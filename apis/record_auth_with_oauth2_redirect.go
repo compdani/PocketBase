@@ -47,6 +47,9 @@ func oauth2RedirectHandler(e *core.RequestEvent) error {
 		e.App.Logger().Warn("Missing OAuth2 state parameter", "userIP", e.RealIP())
 		return oauth2FailureRedirect(e)
 	}
+	if strings.HasPrefix(data.State, oauth2ServerProviderStatePrefix) {
+		return oauth2ServerProviderCallback(e, strings.TrimPrefix(data.State, oauth2ServerProviderStatePrefix), data)
+	}
 
 	client, err := e.App.SubscriptionsBroker().ClientById(data.State)
 	if err != nil || client.IsDiscarded() || !client.HasSubscription(oauth2SubscriptionTopic) {

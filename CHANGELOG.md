@@ -4,6 +4,7 @@
 - Sign-in, account recovery, and the OAuth2 realtime subscription accept requests with an expired or invalid stored token.
 - Added discoverable WebAuthn passkeys for auth collections, including enrollment, sign-in, and credential management.
 - Auth collections can act as OAuth2 and OpenID Connect providers with discovery, PKCE, and dynamic client registration.
+- Added hosted sign-in, remembered accounts, and JS SDK popup SSO with support for MFA.
 
 ## v0.43.0
 

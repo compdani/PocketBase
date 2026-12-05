@@ -1,0 +1,179 @@
+{{define "fields"}}
+{{range $name, $value := .}}<input type="hidden" name="{{$name}}" value="{{$value}}">{{end}}
+{{end}}
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>{{if .ErrorTitle}}{{.ErrorTitle}}{{else}}Sign in to {{.AppName}}{{end}}</title>
+    <style nonce="{{.ScriptNonce}}">
+        :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+        body { display: grid; min-height: 100dvh; place-items: center; margin: 0; padding: 1rem; box-sizing: border-box; }
+        main { box-sizing: border-box; width: min(100%, 28rem); padding: 2rem; border: 1px solid GrayText; border-radius: .75rem; }
+        h1, p { margin: 0 0 1rem; overflow-wrap: anywhere; }
+        form { display: grid; gap: .75rem; margin: 1rem 0; }
+        label { display: grid; gap: .25rem; }
+        input, button { padding: .6rem; font: inherit; min-width: 0; }
+        button { cursor: pointer; }
+        [role="alert"] { font-weight: 600; }
+        [hidden] { display: none !important; }
+    </style>
+</head>
+<body>
+<main>
+    {{if .ErrorTitle}}
+        <h1>{{.ErrorTitle}}</h1>
+        <p>{{.Error}}</p>
+    {{else}}
+        <h1>{{if .MFA}}Additional verification{{else}}Sign in to {{.AppName}}{{end}}</h1>
+        <p>Continue to {{.ClientName}}.</p>
+        {{if .Unverified}}
+            <p>This app registered itself. Signing in lets {{.RedirectHost}} act with your account permissions.</p>
+        {{end}}
+        <p id="sign-in-error" role="alert" {{if not .Error}}hidden{{end}}>{{.Error}}</p>
+        {{if .Account}}
+            <form action="{{.FormAction}}" method="post">
+                {{template "fields" .Fields}}
+                <button name="action" value="continue">Continue as {{.Account}}</button>
+                <button name="action" value="signout">Sign out</button>
+            </form>
+            <p><a href="{{.OtherAccountURL}}">Use another account</a></p>
+        {{else}}
+            {{if .PasswordEnabled}}
+            <form action="{{.FormAction}}" method="post">
+                {{template "fields" .Fields}}
+                <label>{{.IdentityLabel}} <input name="identity" autocomplete="username" value="{{.Identity}}" required></label>
+                <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+                <button>Sign in with password</button>
+            </form>
+            {{end}}
+            {{if .PasskeyEnabled}}
+            <form action="{{.FormAction}}" method="post" id="passkey-form" data-request-url="{{.PasskeyURL}}" hidden>
+                {{template "fields" .Fields}}
+                <input type="hidden" name="passkey_session">
+                <input type="hidden" name="passkey_credential">
+                <button type="button">Sign in with a passkey</button>
+            </form>
+            {{end}}
+            {{if .OTPEnabled}}
+            <form action="{{.FormAction}}" method="post" id="otp-form" data-request-url="{{.OTPURL}}" hidden>
+                {{template "fields" .Fields}}
+                <input type="hidden" name="action" value="otp">
+                <input type="hidden" name="otpId">
+                <label>Email <input name="email" type="email" autocomplete="email" required></label>
+                <button type="button" id="request-otp">Send a code</button>
+                <label id="otp-code" hidden>Code <input name="password" inputmode="numeric" autocomplete="one-time-code" required></label>
+                <button type="submit" id="submit-otp" disabled>Verify code</button>
+            </form>
+            {{end}}
+            {{range .Providers}}
+            <form action="{{$.FormAction}}" method="post">
+                {{template "fields" $.Fields}}
+                <button name="provider" value="{{.Name}}">Continue with {{.DisplayName}}</button>
+            </form>
+            {{end}}
+            {{if not (or .PasswordEnabled .PasskeyEnabled .OTPEnabled .Providers)}}
+                <p>No sign-in methods are available.</p>
+            {{end}}
+            {{if .MFA}}<p><a href="{{.OtherAccountURL}}">Start again</a></p>{{end}}
+        {{end}}
+        <a href="{{.CancelURL}}">Cancel</a>
+    {{end}}
+</main>
+{{if not .ErrorTitle}}
+<script nonce="{{.ScriptNonce}}">
+    const error = document.getElementById("sign-in-error");
+    function report(message) {
+        error.textContent = message;
+        error.hidden = false;
+    }
+    async function requestOptions(url, data) {
+        const response = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(data),
+        });
+        if (!response.ok) throw new Error("Request failed");
+        return response.json();
+    }
+
+    const passkey = document.getElementById("passkey-form");
+    if (passkey && window.PublicKeyCredential) {
+        function decode(value) {
+            return Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
+        }
+        function encode(buffer) {
+            if (!buffer) return null;
+            const value = Array.from(new Uint8Array(buffer), (byte) => String.fromCharCode(byte)).join("");
+            return btoa(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+        }
+        function requestOptions(options) {
+            if (PublicKeyCredential.parseRequestOptionsFromJSON) {
+                return PublicKeyCredential.parseRequestOptionsFromJSON(options);
+            }
+            return {
+                ...options,
+                challenge: decode(options.challenge),
+                allowCredentials: (options.allowCredentials || []).map((entry) => ({ ...entry, id: decode(entry.id) })),
+            };
+        }
+        function serialize(credential) {
+            if (credential.toJSON) return credential.toJSON();
+            const response = credential.response;
+            return {
+                id: credential.id,
+                type: credential.type,
+                rawId: encode(credential.rawId),
+                clientExtensionResults: credential.getClientExtensionResults(),
+                response: {
+                    authenticatorData: encode(response.authenticatorData),
+                    clientDataJSON: encode(response.clientDataJSON),
+                    signature: encode(response.signature),
+                    userHandle: encode(response.userHandle),
+                },
+            };
+        }
+        passkey.hidden = false;
+        const button = passkey.querySelector("button");
+        button.addEventListener("click", async () => {
+            button.disabled = true;
+            try {
+                const { sessionId, options } = await requestOptions(passkey.dataset.requestUrl, {});
+                const publicKey = requestOptions(options.publicKey);
+                const credential = await navigator.credentials.get({ publicKey });
+                passkey.elements.passkey_session.value = sessionId;
+                passkey.elements.passkey_credential.value = JSON.stringify(serialize(credential));
+                passkey.submit();
+            } catch {
+                report("Passkey sign-in failed. Try again or choose another method.");
+                button.disabled = false;
+            }
+        });
+    }
+
+    const otp = document.getElementById("otp-form");
+    if (otp) {
+        otp.hidden = false;
+        const send = document.getElementById("request-otp");
+        send.addEventListener("click", async () => {
+            const email = otp.elements.email;
+            if (!email.reportValidity()) return;
+            send.disabled = true;
+            try {
+                const result = await requestOptions(otp.dataset.requestUrl, { email: email.value });
+                otp.elements.otpId.value = result.otpId;
+                document.getElementById("otp-code").hidden = false;
+                document.getElementById("submit-otp").disabled = false;
+                otp.elements.password.focus();
+            } catch {
+                report("Could not send the verification code. Try again.");
+            } finally {
+                send.disabled = false;
+            }
+        });
+    }
+</script>
+{{end}}
+</body>
+</html>

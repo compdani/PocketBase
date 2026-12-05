@@ -156,12 +156,17 @@ migrate((app) => {
       "codeDuration": 120,
       "enabled": false,
       "issuerURL": "",
+      "popup": {
+        "enabled": false,
+        "origins": []
+      },
       "registration": {
         "allowedRedirectHosts": [],
         "enabled": false,
         "rateLimit": 0
       },
-      "rootDiscovery": false
+      "rootDiscovery": false,
+      "sessionDuration": 0
     },
     "otp": {
       "duration": 180,
@@ -356,12 +361,17 @@ func init() {
 				"codeDuration": 120,
 				"enabled": false,
 				"issuerURL": "",
+				"popup": {
+					"enabled": false,
+					"origins": []
+				},
 				"registration": {
 					"allowedRedirectHosts": [],
 					"enabled": false,
 					"rateLimit": 0
 				},
-				"rootDiscovery": false
+				"rootDiscovery": false,
+				"sessionDuration": 0
 			},
 			"otp": {
 				"duration": 180,
@@ -645,12 +655,17 @@ migrate((app) => {
       "codeDuration": 120,
       "enabled": false,
       "issuerURL": "",
+      "popup": {
+        "enabled": false,
+        "origins": []
+      },
       "registration": {
         "allowedRedirectHosts": [],
         "enabled": false,
         "rateLimit": 0
       },
-      "rootDiscovery": false
+      "rootDiscovery": false,
+      "sessionDuration": 0
     },
     "otp": {
       "duration": 180,
@@ -848,12 +863,17 @@ func init() {
 				"codeDuration": 120,
 				"enabled": false,
 				"issuerURL": "",
+				"popup": {
+					"enabled": false,
+					"origins": []
+				},
 				"registration": {
 					"allowedRedirectHosts": [],
 					"enabled": false,
 					"rateLimit": 0
 				},
-				"rootDiscovery": false
+				"rootDiscovery": false,
+				"sessionDuration": 0
 			},
 			"otp": {
 				"duration": 180,

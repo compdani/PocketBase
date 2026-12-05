@@ -7,8 +7,14 @@ export function oauth2ServerAccordion(collection) {
                 collection.oauth2Server = {
                     enabled: false,
                     codeDuration: 120,
+                    sessionDuration: 0,
+                    popup: { enabled: false, origins: [] },
                     clients: [],
                 };
+            }
+
+            if (!collection.oauth2Server.popup) {
+                collection.oauth2Server.popup = { enabled: false, origins: [] };
             }
 
             if (!collection.oauth2Server.registration) {
@@ -191,7 +197,7 @@ export function oauth2ServerAccordion(collection) {
                                         data.config.clients.splice(index, 1);
 
                                         if (
-                                            data.config.clients.length == 0
+                                            data.config.clients.length == 0 && !data.config.popup.enabled
                                             && !data.config.registration.enabled
                                         ) {
                                             data.config.enabled = false;
@@ -296,6 +302,99 @@ export function oauth2ServerAccordion(collection) {
                     }),
                 ),
             ),
+            t.div(
+                { className: "col-sm-12" },
+                t.div(
+                    { className: "field" },
+                    t.label({
+                        htmlFor: uniqueId + ".sessionDuration",
+                        textContent: "Remember sign-in for (in seconds, 0 = always ask)",
+                    }),
+                    t.input({
+                        type: "number",
+                        id: uniqueId + ".sessionDuration",
+                        name: "oauth2Server.sessionDuration",
+                        min: 0,
+                        max: 31536000,
+                        step: 1,
+                        value: () => data.config.sessionDuration ?? 0,
+                        oninput: (e) => (data.config.sessionDuration = parseInt(e.target.value, 10) || 0),
+                    }),
+                ),
+                t.div(
+                    { className: "field-help" },
+                    "Returning users can choose a remembered account. "
+                        + "Ends on sign out (/oauth2-server/logout), password change or expiry. 2592000 = 30 days.",
+                ),
+            ),
+            t.div(
+                { className: "col-sm-12" },
+                t.div(
+                    { className: "field" },
+                    t.input({
+                        type: "checkbox",
+                        id: uniqueId + ".popup.enabled",
+                        name: "oauth2Server.popup.enabled",
+                        className: "switch",
+                        checked: () => data.config.popup.enabled,
+                        onchange: (e) => {
+                            data.config.popup.enabled = e.target.checked;
+                            if (e.target.checked) {
+                                data.config.enabled = true;
+                                ensureDefaults();
+                            }
+                        },
+                    }),
+                    t.label({
+                        htmlFor: uniqueId + ".popup.enabled",
+                        textContent: "Popup sign-in for your own frontends (no client needed)",
+                    }),
+                ),
+                t.div(
+                    { className: "field-help" },
+                    "Your frontend signs in with a popup on this page, without handling the password: ",
+                    t.code(
+                        null,
+                        "await pb.collection(\"" + (collection.name || "COLLECTION")
+                            + "\").authWithOAuth2({ provider: \"sso\" })",
+                    ),
+                    ". No extra setup, it appears as the \"sso\" provider for the allowed origins below.",
+                ),
+            ),
+            () => {
+                if (!data.config.popup.enabled) {
+                    return;
+                }
+
+                return t.div(
+                    { className: "col-sm-12" },
+                    t.div(
+                        { className: "field" },
+                        t.label({
+                            htmlFor: uniqueId + ".popup.origins",
+                            textContent: "Popup sign-in allowed origins (one per line)",
+                        }),
+                        t.textarea({
+                            id: uniqueId + ".popup.origins",
+                            name: "oauth2Server.popup.origins",
+                            rows: 2,
+                            spellcheck: false,
+                            placeholder: "https://app.example.com\nhttp://localhost:5173",
+                            value: () => (data.config.popup.origins || []).join("\n"),
+                            onchange: (e) => {
+                                data.config.popup.origins = e.target.value
+                                    .split("\n")
+                                    .map((v) => v.trim())
+                                    .filter(Boolean);
+                            },
+                        }),
+                    ),
+                    t.div(
+                        { className: "field-help" },
+                        "Sites that may open the popup. Only the Application URL (and this server on localhost) is allowed implicitly, so list every other frontend origin.",
+                    ),
+                );
+            },
             t.div(
                 { className: "col-sm-12" },
                 t.div(

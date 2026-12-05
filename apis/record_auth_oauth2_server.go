@@ -38,7 +38,15 @@ func bindRecordAuthOAuth2ServerApi(sub *router.RouterGroup[*core.RequestEvent]) 
 	sub.POST("/oauth2-server/register", oauth2ServerRegister).Bind(BodyLimit(16384), SkipSuccessActivityLog())
 	sub.GET("/oauth2-server/authorize", oauth2ServerAuthorizePage).Bind(
 		collectionPathRateLimit("", "oauth2ServerAuthorize"),
+		SkipSuccessActivityLog(),
 	)
+	sub.POST("/oauth2-server/authorize", oauth2ServerAuthorizeSubmit).Bind(
+		collectionPathRateLimit("", "oauth2ServerAuthorize", "auth"),
+		BodyLimit(256<<10),
+		SkipSuccessActivityLog(),
+	)
+	sub.GET("/oauth2-server/logout", oauth2ServerLogout).Bind(SkipSuccessActivityLog())
+	sub.POST("/oauth2-server/logout", oauth2ServerLogout).Bind(SkipSuccessActivityLog())
 	sub.POST("/oauth2-server/token", oauth2ServerToken).Bind(
 		collectionPathRateLimit("", "oauth2ServerToken"),
 		SkipSuccessActivityLog(),
@@ -76,6 +84,7 @@ type oauth2ServerAuthorizeParams struct {
 	CodeChallenge       string `form:"code_challenge"`
 	CodeChallengeMethod string `form:"code_challenge_method"`
 	Prompt              string `form:"prompt"`
+	PopupOrigin         string `form:"popup_origin"`
 }
 
 func oauth2ServerParamsFromQuery(q url.Values) oauth2ServerAuthorizeParams {
@@ -89,6 +98,7 @@ func oauth2ServerParamsFromQuery(q url.Values) oauth2ServerAuthorizeParams {
 		CodeChallenge:       q.Get("code_challenge"),
 		CodeChallengeMethod: q.Get("code_challenge_method"),
 		Prompt:              q.Get("prompt"),
+		PopupOrigin:         q.Get("popup_origin"),
 	}
 }
 
@@ -107,12 +117,40 @@ func (err *oauth2ServerAuthorizeError) Error() string {
 }
 
 func (p *oauth2ServerAuthorizeParams) validate(e *core.RequestEvent, collection *core.Collection) (core.OAuth2ServerClient, *oauth2ServerAuthorizeError) {
-	client, ok := findOAuth2ServerClient(e.App, collection, p.ClientId)
-	if !ok {
-		return client, &oauth2ServerAuthorizeError{code: "invalid_client", description: "Unknown or missing client_id."}
-	}
-	if !client.HasRedirectURI(p.RedirectURI) {
-		return client, &oauth2ServerAuthorizeError{code: "invalid_request", description: "The redirect_uri is not registered for this client."}
+	var client core.OAuth2ServerClient
+
+	if p.isPopup() {
+		// popup sign-in: no registered client; it returns to this server own OAuth2 redirect
+		// handler (which hands the code to the frontend over realtime) for the listed frontend origin
+		if !collection.OAuth2Server.Popup.Enabled {
+			return client, &oauth2ServerAuthorizeError{code: "invalid_client", description: "The popup sign-in is not enabled for this account type."}
+		}
+
+		if !isOAuth2ServerPopupRedirectURL(e, p.RedirectURI) {
+			return client, &oauth2ServerAuthorizeError{code: "invalid_request", description: "The redirect_uri is not valid for the popup sign-in."}
+		}
+
+		if !isOAuth2ServerPopupOrigin(e, collection, p.PopupOrigin) {
+			return client, &oauth2ServerAuthorizeError{code: "invalid_request", description: "The frontend origin is not allowed to use popup sign-in."}
+		}
+
+		client = oauth2ServerPopupClient(p.PopupOrigin)
+
+		// a silent sign-in would hand the token of the remembered user to the frontend
+		// without asking, so the popup always shows the account chooser or the form
+		if hasOAuth2ServerPrompt(p.Prompt, "none") {
+			return client, &oauth2ServerAuthorizeError{code: "invalid_request", description: "prompt=none is not supported by the popup sign-in.", redirect: true}
+		}
+	} else {
+		var ok bool
+		client, ok = findOAuth2ServerClient(e.App, collection, p.ClientId)
+		if !ok {
+			return client, &oauth2ServerAuthorizeError{code: "invalid_client", description: "Unknown or missing client_id."}
+		}
+
+		if !client.HasRedirectURI(p.RedirectURI) {
+			return client, &oauth2ServerAuthorizeError{code: "invalid_request", description: "The redirect_uri is not registered for this client."}
+		}
 	}
 
 	if client.SelfRegistered && hasOAuth2ServerPrompt(p.Prompt, "none") {
@@ -142,7 +180,7 @@ func (p *oauth2ServerAuthorizeParams) validate(e *core.RequestEvent, collection 
 	}
 
 	// Public and dynamically registered clients require PKCE.
-	if p.CodeChallenge != "" || p.CodeChallengeMethod != "" || client.Public || client.SelfRegistered {
+	if p.CodeChallenge != "" || p.CodeChallengeMethod != "" || p.isPopup() || client.Public || client.SelfRegistered {
 		if p.CodeChallengeMethod != "S256" {
 			return client, &oauth2ServerAuthorizeError{code: "invalid_request", description: "Only code_challenge_method=S256 is supported.", redirect: true}
 		}
@@ -182,19 +220,14 @@ func oauth2ServerAuthorizePage(e *core.RequestEvent) error {
 	if authErr != nil {
 		return oauth2ServerAuthorizeFailure(e, collection, params, authErr)
 	}
-	if client.SelfRegistered || e.Auth == nil || e.Auth.Collection().Id != collection.Id {
-		return oauth2ServerAuthorizeFailure(e, collection, params, &oauth2ServerAuthorizeError{
-			code: "login_required", description: "The user is not signed in.", redirect: true,
-		})
+	if !client.SelfRegistered && !params.isPopup() && e.Auth != nil && e.Auth.Collection().Id == collection.Id &&
+		!hasOAuth2ServerPrompt(params.Prompt, "login", "consent", "select_account") {
+		if err := checkOAuth2ServerAuthRule(e, collection, e.Auth); err != nil {
+			return err
+		}
+		return redirectOAuth2ServerCode(e, collection, client, params, e.Auth)
 	}
-	if err := checkOAuth2ServerAuthRule(e, collection, e.Auth); err != nil {
-		return err
-	}
-	continueURL, err := issueOAuth2ServerCode(e, collection, client, params, e.Auth)
-	if err != nil {
-		return e.InternalServerError("Failed to create authorization code.", err)
-	}
-	return e.Redirect(http.StatusSeeOther, continueURL)
+	return oauth2ServerHostedPage(e, collection, client, params)
 }
 
 func checkOAuth2ServerAuthRule(e *core.RequestEvent, collection *core.Collection, record *core.Record) error {
@@ -215,7 +248,9 @@ func oauth2ServerAuthorizeFailure(e *core.RequestEvent, collection *core.Collect
 		result["iss"] = oauth2ServerIssuer(e, collection)
 		return e.Redirect(http.StatusSeeOther, oauth2ServerRedirectURL(params.RedirectURI, result))
 	}
-	return e.JSON(http.StatusBadRequest, result)
+	return renderOAuth2ServerPage(e, http.StatusBadRequest, oauth2ServerPageData{
+		AppName: e.App.Settings().Meta.AppName, ErrorTitle: "Invalid authorization request", Error: authErr.description,
+	})
 }
 
 type oauth2ServerTokenForm struct {
@@ -495,6 +530,8 @@ func oauth2ServerDiscovery(e *core.RequestEvent) error {
 		"scopes_supported":                               []string{"openid", "email", "profile"},
 		"claims_supported":                               []string{"sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "email", "email_verified", "name", "preferred_username"},
 		"authorization_response_iss_parameter_supported": true,
+		"end_session_endpoint":                           issuer + "/logout",
+		"prompt_values_supported":                        []string{"none", "login", "consent", "select_account"},
 	}
 	if collection.OAuth2Server.Registration.Enabled {
 		md["registration_endpoint"] = issuer + "/register"
@@ -528,7 +565,11 @@ func issueOAuth2ServerCode(e *core.RequestEvent, collection *core.Collection, cl
 	code.SetCode(rawCode)
 	code.SetRedirectURI(params.RedirectURI)
 	code.SetScope(params.Scope)
-	code.SetNonce(params.Nonce)
+	if params.isPopup() {
+		code.SetNonce(params.PopupOrigin)
+	} else {
+		code.SetNonce(params.Nonce)
+	}
 	code.SetCodeChallenge(params.CodeChallenge)
 	code.SetCodeChallengeMethod(params.CodeChallengeMethod)
 	if err := e.App.Save(code); err != nil {

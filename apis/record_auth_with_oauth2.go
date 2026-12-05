@@ -33,13 +33,8 @@ func recordAuthWithOAuth2(e *core.RequestEvent) error {
 		return err
 	}
 
-	if !collection.OAuth2.Enabled {
+	if !collection.OAuth2.Enabled && !collection.OAuth2Server.Popup.Enabled {
 		return e.ForbiddenError("The collection is not configured to allow OAuth2 authentication.", nil)
-	}
-
-	var fallbackAuthRecord *core.Record
-	if e.Auth != nil && e.Auth.Collection().Id == collection.Id {
-		fallbackAuthRecord = e.Auth
 	}
 
 	e.Set(core.RequestEventKeyInfoContext, core.RequestInfoContextOAuth2)
@@ -55,8 +50,25 @@ func recordAuthWithOAuth2(e *core.RequestEvent) error {
 		form.RedirectURL = form.RedirectUrl
 	}
 
+	if form.Provider == oauth2ServerSSOProvider {
+		return recordAuthWithSSO(e, form)
+	}
+
+	if !collection.OAuth2.Enabled {
+		return e.ForbiddenError("The collection is not configured to allow OAuth2 authentication.", nil)
+	}
+
 	if err = form.validate(); err != nil {
 		return firstApiError(err, e.BadRequestError("An error occurred while loading the submitted data.", err))
+	}
+
+	return oauth2Authenticate(e, collection, form)
+}
+
+func oauth2Authenticate(e *core.RequestEvent, collection *core.Collection, form *recordOAuth2LoginForm) error {
+	var fallbackAuthRecord *core.Record
+	if e.Auth != nil && e.Auth.Collection().Id == collection.Id {
+		fallbackAuthRecord = e.Auth
 	}
 
 	// exchange token for OAuth2 user info and locate existing ExternalAuth rel
@@ -152,6 +164,16 @@ func recordAuthWithOAuth2(e *core.RequestEvent) error {
 	event.IsNewRecord = authRecord == nil
 
 	return e.App.OnRecordAuthWithOAuth2Request().Trigger(event, func(e *core.RecordAuthWithOAuth2RequestEvent) error {
+		if ctx, _ := e.Get(oauth2HostedAuthKey).(*oauth2HostedAuth); ctx != nil {
+			if ctx.mfa != nil && (e.Record == nil || e.Record.Id != ctx.mfa.RecordRef()) {
+				return e.BadRequestError("The sign-in must use the same account.", nil)
+			}
+			if e.Record != nil {
+				if err := checkOAuth2ServerAuthRule(e.RequestEvent, collection, e.Record); err != nil {
+					return err
+				}
+			}
+		}
 		if err := oauth2Submit(e, externalAuthRel); err != nil {
 			return firstApiError(err, e.BadRequestError("Failed to authenticate.", err))
 		}

@@ -54,6 +54,11 @@ type OAuth2ServerConfig struct {
 	// CodeDuration specifies how long an issued authorization code is valid (in seconds).
 	CodeDuration int64 `form:"codeDuration" json:"codeDuration"`
 
+	// SessionDuration is the time in seconds to remember the last signed-in account (zero disables it).
+	SessionDuration int64 `form:"sessionDuration" json:"sessionDuration"`
+
+	Popup OAuth2ServerPopupConfig `form:"popup" json:"popup"`
+
 	// Clients lists the applications allowed to request authorization.
 	Clients []OAuth2ServerClient `form:"clients" json:"clients"`
 }
@@ -67,10 +72,44 @@ func (c OAuth2ServerConfig) Validate() error {
 	return validation.ValidateStruct(&c,
 		validation.Field(&c.IssuerURL, validation.By(checkOAuth2ServerIssuerURL)),
 		validation.Field(&c.Registration),
+		validation.Field(&c.Popup),
+		validation.Field(&c.SessionDuration, validation.Min(0), validation.Max(31536000)),
 		validation.Field(&c.SigningKey, validation.By(checkOAuth2ServerSigningKey)),
 		validation.Field(&c.CodeDuration, validation.Required, validation.Min(10), validation.Max(600)),
-		validation.Field(&c.Clients, validation.When(!c.Registration.Enabled, validation.Required), validation.By(checkOAuth2ServerClients)),
+		validation.Field(&c.Clients, validation.When(!c.Registration.Enabled && !c.Popup.Enabled, validation.Required), validation.By(checkOAuth2ServerClients)),
 	)
+}
+
+// OAuth2ServerPopupConfig defines the options of the popup sign-in.
+//
+// A frontend opens the hosted sign-in page in a popup and receives a
+// single-use code through realtime, which it exchanges for the
+// regular auth token (PKCE is required, there is no client secret).
+type OAuth2ServerPopupConfig struct {
+	Enabled bool `form:"enabled" json:"enabled"`
+
+	// Origins lists the additional frontend origins allowed to use the
+	// popup sign-in (eg. "https://app.example.com").
+	//
+	// The origin of the application URL setting (and the local server on
+	// loopback) is always allowed; every other frontend origin must be listed.
+	Origins []string `form:"origins" json:"origins"`
+}
+
+// Validate makes OAuth2ServerPopupConfig validatable by implementing [validation.Validatable] interface.
+func (c OAuth2ServerPopupConfig) Validate() error {
+	if !c.Enabled {
+		return nil // no need to validate
+	}
+
+	return validation.ValidateStruct(&c,
+		validation.Field(&c.Origins, validation.Each(validation.By(checkOAuth2ServerPopupOrigin))),
+	)
+}
+
+// SessionDurationTime returns the remembered sign-in lifetime as [time.Duration].
+func (c OAuth2ServerConfig) SessionDurationTime() time.Duration {
+	return time.Duration(c.SessionDuration) * time.Second
 }
 
 // CodeDurationTime returns the authorization code lifetime as [time.Duration].
@@ -110,6 +149,47 @@ func checkOAuth2ServerClients(value any) error {
 			}
 		}
 		existing[client.Id] = struct{}{}
+	}
+
+	return nil
+}
+
+// checkOAuth2ServerPopupOrigin accepts only serialized origins (scheme://host[:port], lowercase,
+// no default port, userinfo, path, query or fragment), because they are compared as is
+// with the Origin header when redeeming a popup sign-in code.
+func checkOAuth2ServerPopupOrigin(value any) error {
+	raw, _ := value.(string)
+
+	invalid := validation.NewError("validation_invalid_origin", "Must be an origin like https://app.example.com (lowercase, no path, no default port).")
+
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.Path != "" || u.Opaque != "" {
+		return invalid
+	}
+
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return invalid
+	}
+
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return validation.NewError("validation_insecure_origin", "Plain http is allowed only for localhost.")
+	}
+
+	port := u.Port()
+	if strings.HasSuffix(u.Host, ":") {
+		return invalid // empty explicit port
+	}
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+			return invalid
+		}
+		if (u.Scheme == "https" && n == 443) || (u.Scheme == "http" && n == 80) {
+			return invalid
+		}
+	}
+	if raw != u.Scheme+"://"+strings.ToLower(u.Host) {
+		return invalid
 	}
 
 	return nil
