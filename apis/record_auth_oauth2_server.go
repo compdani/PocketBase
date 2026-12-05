@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
+	"math/big"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -225,7 +226,7 @@ func oauth2ServerAuthorizePage(e *core.RequestEvent) error {
 		if err := checkOAuth2ServerAuthRule(e, collection, e.Auth); err != nil {
 			return err
 		}
-		return redirectOAuth2ServerCode(e, collection, client, params, e.Auth)
+		return redirectOAuth2ServerCode(e, collection, client, params, e.Auth, time.Time{}) // the sign-in time of the token isn't known
 	}
 	return oauth2ServerHostedPage(e, collection, client, params)
 }
@@ -437,12 +438,23 @@ func oauth2ServerProfileClaims(record *core.Record, scope string) map[string]any
 }
 
 func newOAuth2ServerIdToken(e *core.RequestEvent, collection *core.Collection, client core.OAuth2ServerClient, record *core.Record, code *core.OAuth2Code) (string, error) {
+	// the issuer of the authorization response (the code could be exchanged
+	// with another collection identifier in the url)
+	issuer := code.Issuer()
+	if issuer == "" {
+		issuer = oauth2ServerIssuer(e, collection)
+	}
+
 	claims := jwt.MapClaims{
-		"iss":       oauth2ServerIssuer(e, collection),
-		"sub":       record.Id,
-		"aud":       client.Id,
-		"iat":       time.Now().Unix(),
-		"auth_time": code.Created().Time().Unix(),
+		"iss": issuer,
+		"sub": record.Id,
+		"aud": client.Id,
+		"iat": time.Now().Unix(),
+	}
+
+	// omitted when the sign-in time isn't known (eg. a silent authorization with an auth token)
+	if authTime := code.AuthTime(); authTime > 0 {
+		claims["auth_time"] = authTime
 	}
 
 	if code.Nonce() != "" {
@@ -492,19 +504,16 @@ func oauth2ServerUserInfo(e *core.RequestEvent) error {
 }
 
 func oauth2ServerIssuer(e *core.RequestEvent, collection *core.Collection) string {
+	// without an explicit issuer, the public url of the server
+	// (the same base as the other generated urls, see oauth2ServerBaseURL)
+	// (the normalized origin, eg. without a default port, so that equivalent
+	// public addresses get the same issuer)
 	base := collection.OAuth2Server.IssuerBase()
 	if base == "" {
-		base = strings.TrimRight(e.App.Settings().Meta.AppURL, "/")
-	}
-	if base == "" {
-		scheme := "http"
-		if e.IsTLS() {
-			scheme = "https"
-		}
-		base = scheme + "://" + e.Request.Host
+		base = normalizedOrigin(oauth2ServerBaseURL(e))
 	}
 
-	return base + "/api/collections/" + url.PathEscape(collection.Name) + "/oauth2-server"
+	return base + oauth2ServerCollectionAPIURL(e, collection) + "/oauth2-server"
 }
 
 func oauth2ServerDiscovery(e *core.RequestEvent) error {
@@ -552,10 +561,12 @@ func oauth2ServerJWKS(e *core.RequestEvent) error {
 	if err != nil {
 		return err
 	}
-	return e.JSON(200, map[string]any{"keys": []any{map[string]any{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "oauth2-server", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB"}}})
+	return e.JSON(200, map[string]any{"keys": []any{map[string]any{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "oauth2-server", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes())}}})
 }
 
-func issueOAuth2ServerCode(e *core.RequestEvent, collection *core.Collection, client core.OAuth2ServerClient, params oauth2ServerAuthorizeParams, record *core.Record) (string, error) {
+// issueOAuth2ServerCode creates an authorization code for the record that
+// authenticated at authTime (reported as the id_token auth_time; zero if unknown).
+func issueOAuth2ServerCode(e *core.RequestEvent, collection *core.Collection, client core.OAuth2ServerClient, params oauth2ServerAuthorizeParams, record *core.Record, authTime time.Time) (string, error) {
 	rawCode := security.RandomString(48)
 
 	code := core.NewOAuth2Code(e.App)
@@ -572,6 +583,9 @@ func issueOAuth2ServerCode(e *core.RequestEvent, collection *core.Collection, cl
 	}
 	code.SetCodeChallenge(params.CodeChallenge)
 	code.SetCodeChallengeMethod(params.CodeChallengeMethod)
+	code.SetAuthTime(authTime)
+	issuer := oauth2ServerIssuer(e, collection)
+	code.SetIssuer(issuer)
 	if err := e.App.Save(code); err != nil {
 		return "", err
 	}
@@ -579,7 +593,7 @@ func issueOAuth2ServerCode(e *core.RequestEvent, collection *core.Collection, cl
 	return oauth2ServerRedirectURL(params.RedirectURI, map[string]string{
 		"code":  rawCode,
 		"state": params.State,
-		"iss":   oauth2ServerIssuer(e, collection),
+		"iss":   issuer,
 	}), nil
 }
 

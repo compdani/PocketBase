@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"html/template"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis/internal/systemui"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
@@ -18,6 +20,14 @@ import (
 )
 
 const oauth2HostedAuthKey = "__pbOAuth2HostedAuth__"
+
+// oauth2ServerCollectionPathKey keeps the collection id as path identifier for
+// requests without a collection path (the provider redirect callback).
+const oauth2ServerCollectionPathKey = "__pbOAuth2ServerCollectionPath__"
+
+// oauth2ServerPublicBaseURLKey keeps the public url of a flow started by another
+// request (see oauth2ServerBaseURL).
+const oauth2ServerPublicBaseURLKey = "__pbOAuth2ServerPublicBaseURL__"
 
 type oauth2HostedAuth struct {
 	collection *core.Collection
@@ -39,9 +49,9 @@ type oauth2ServerAuthorizeForm struct {
 
 func oauth2ServerHostedPage(e *core.RequestEvent, collection *core.Collection, client core.OAuth2ServerClient, params oauth2ServerAuthorizeParams) error {
 	if !client.SelfRegistered && !hasOAuth2ServerPrompt(params.Prompt, "login") {
-		if record := readOAuth2ServerSession(e, collection); record != nil {
+		if record, authTime := readOAuth2ServerSession(e, collection); record != nil {
 			if hasOAuth2ServerPrompt(params.Prompt, "none") {
-				return redirectOAuth2ServerCode(e, collection, client, params, record)
+				return redirectOAuth2ServerCode(e, collection, client, params, record, authTime)
 			}
 			return renderOAuth2ServerAccountChooser(e, collection, client, params, record)
 		}
@@ -56,8 +66,8 @@ func oauth2ServerHostedPage(e *core.RequestEvent, collection *core.Collection, c
 	return renderOAuth2ServerLoginPage(e, http.StatusOK, collection, client, params, "", "")
 }
 
-func redirectOAuth2ServerCode(e *core.RequestEvent, collection *core.Collection, client core.OAuth2ServerClient, params oauth2ServerAuthorizeParams, record *core.Record) error {
-	target, err := issueOAuth2ServerCode(e, collection, client, params, record)
+func redirectOAuth2ServerCode(e *core.RequestEvent, collection *core.Collection, client core.OAuth2ServerClient, params oauth2ServerAuthorizeParams, record *core.Record, authTime time.Time) error {
+	target, err := issueOAuth2ServerCode(e, collection, client, params, record, authTime)
 	if err != nil {
 		return e.InternalServerError("Failed to create authorization code.", err)
 	}
@@ -66,16 +76,61 @@ func redirectOAuth2ServerCode(e *core.RequestEvent, collection *core.Collection,
 	return e.Redirect(http.StatusSeeOther, target)
 }
 
-// isOAuth2ServerSameSitePost checks the browser's Origin or Fetch Metadata
-// headers when they are available.
+// isOAuth2ServerSameSitePost checks that a browser form post comes from this site.
+//
+// The Origin header is required (browsers always send it with posts): without it
+// the request can't be told apart from a cross-site one, nor the public scheme of
+// the browser (the cookies set by these posts must be Secure for https pages).
 func isOAuth2ServerSameSitePost(e *core.RequestEvent) bool {
 	if site := e.Request.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
 		return false
 	}
-	if origin := e.Request.Header.Get("Origin"); origin != "" {
-		return origin == normalizedOrigin(oauth2ServerBaseURL(e))
+
+	origin := e.Request.Header.Get("Origin")
+
+	return origin != "" && isOAuth2ServerOwnOrigin(e, origin)
+}
+
+// isOAuth2ServerOwnOrigin reports whether origin is this server
+// (the public origin, see [oauth2ServerBaseURL]).
+func isOAuth2ServerOwnOrigin(e *core.RequestEvent, origin string) bool {
+	normalized := normalizedOrigin(origin)
+
+	return normalized != "" && normalized == origin && normalized == normalizedOrigin(oauth2ServerBaseURL(e))
+}
+
+// sameHost reports whether a and b are the same host for scheme, ignoring the
+// letter case, the default port of scheme and the spelling of IP addresses
+// (of the same family, eg. an IPv4 address isn't its IPv4-mapped IPv6 form).
+func sameHost(a, b string, scheme string) bool {
+	defaultPort := "80"
+	if scheme == "https" {
+		defaultPort = "443"
 	}
-	return true
+
+	split := func(host string) (string, string) {
+		hostname, port, err := net.SplitHostPort(host)
+		if err != nil {
+			hostname, port = strings.Trim(host, "[]"), ""
+		}
+		if port == "" {
+			port = defaultPort
+		}
+		return hostname, port
+	}
+
+	aName, aPort := split(a)
+	bName, bPort := split(b)
+	if aName == "" || bName == "" || aPort != bPort {
+		return false
+	}
+
+	if aIP, bIP := net.ParseIP(aName), net.ParseIP(bName); aIP != nil || bIP != nil {
+		return aIP != nil && bIP != nil && aIP.Equal(bIP) &&
+			strings.Contains(aName, ":") == strings.Contains(bName, ":")
+	}
+
+	return strings.EqualFold(aName, bName)
 }
 
 func oauth2ServerAuthorizeSubmit(e *core.RequestEvent) error {
@@ -103,14 +158,18 @@ func oauth2ServerAuthorizeSubmit(e *core.RequestEvent) error {
 	switch form.Action {
 	case "continue":
 		if !client.SelfRegistered && !hasOAuth2ServerPrompt(params.Prompt, "login") {
-			if record := readOAuth2ServerSession(e, collection); record != nil {
-				return redirectOAuth2ServerCode(e, collection, client, params, record)
+			if record, authTime := readOAuth2ServerSession(e, collection); record != nil {
+				return redirectOAuth2ServerCode(e, collection, client, params, record, authTime)
 			}
 		}
 		return renderOAuth2ServerLoginPage(e, http.StatusBadRequest, collection, client, params, "", "Sign in to continue to this app.")
 	case "signout":
 		clearOAuth2ServerSession(e, collection)
 		return renderOAuth2ServerLoginPage(e, http.StatusOK, collection, client, params, "", "")
+	}
+
+	if err := checkOAuth2HostedMethodRateLimit(e, collection, form); err != nil {
+		return err
 	}
 
 	mfa, err := loadOAuth2HostedMFA(e, collection, params, form.MFAId, form.MFAToken)
@@ -143,6 +202,43 @@ func oauth2ServerAuthorizeSubmit(e *core.RequestEvent) error {
 		return hosted.renderMFA(e, apiErr.Status, mfa.Id, form.MFAToken, mfa.Method(), apiErr.Message)
 	}
 	return renderOAuth2ServerLoginPage(e, apiErr.Status, collection, client, params, form.Identity, apiErr.Message)
+}
+
+// checkOAuth2HostedMethodRateLimit applies the rate limit rules of the auth method
+// used by the hosted form (eg. "users:authWithPassword"), so that the form can't be
+// used to get around them.
+//
+// Only rules that name the method are applied here (the generic ones are already
+// applied to the route) and they share the counter of the method's own endpoint.
+func checkOAuth2HostedMethodRateLimit(e *core.RequestEvent, collection *core.Collection, form *oauth2ServerAuthorizeForm) error {
+	if skipRateLimit(e) {
+		return nil
+	}
+
+	var action, path string
+	switch {
+	case form.Provider != "":
+		action, path = "authWithOAuth2", "auth-with-oauth2"
+	case form.PasskeySession != "":
+		action, path = "authWithPasskey", "auth-with-passkey"
+	case form.Action == "otp":
+		action, path = "authWithOTP", "auth-with-otp"
+	default:
+		action, path = "authWithPassword", "auth-with-password"
+	}
+
+	// the same labels (in the same order) as the method endpoint
+	labels := []string{collection.Name + ":" + action, collection.Name + ":auth", "*:" + action, "*:auth"}
+
+	rule, ok := e.App.Settings().RateLimits.FindRateLimitRule(labels, defaultRateLimitAudience(e)...)
+	if !ok || !strings.HasSuffix(rule.Label, ":"+action) {
+		return nil
+	}
+
+	// the limiter id of the endpoint (see checkCollectionRateLimit)
+	rtId := collection.Id + "POST /api/collections/{collection}/" + path + action + "auth" + rule.Audience
+
+	return checkRateLimit(e, rtId, rule)
 }
 
 func oauth2ServerAuthenticatePasskey(e *core.RequestEvent, collection *core.Collection, form *oauth2ServerAuthorizeForm) error {
@@ -178,11 +274,13 @@ func (h *oauth2HostedAuth) next(e *core.RequestEvent, record *core.Record, metho
 		return h.renderMFA(e, http.StatusUnauthorized, mfaId, token, method, "")
 	}
 
-	target, err := issueOAuth2ServerCode(e, h.collection, h.client, h.params, record)
+	// the same sign-in time for the code and the remembered session
+	authTime := time.Now()
+	target, err := issueOAuth2ServerCode(e, h.collection, h.client, h.params, record, authTime)
 	if err != nil {
 		return e.InternalServerError("Failed to create authorization code.", err)
 	}
-	setOAuth2ServerSession(e, h.collection, record, h.mfa != nil)
+	setOAuth2ServerSession(e, h.collection, record, h.mfa != nil, authTime)
 	e.Response.Header().Set("Cache-Control", "no-store")
 	e.Response.Header().Set("Referrer-Policy", "no-referrer")
 	return e.Redirect(http.StatusSeeOther, target)
@@ -214,14 +312,23 @@ func loadOAuth2HostedMFA(e *core.RequestEvent, collection *core.Collection, para
 	return mfa, nil
 }
 
-func oauth2ServerCollectionAPIURL(collection *core.Collection) string {
-	return "/api/collections/" + url.PathEscape(collection.Name)
+// oauth2ServerCollectionAPIURL returns the collection api path, keeping the
+// collection identifier of the current request (its name or id) so that the
+// session cookie path and the issuer match the urls the client uses.
+func oauth2ServerCollectionAPIURL(e *core.RequestEvent, collection *core.Collection) string {
+	identifier := collection.Name
+	if v := e.Request.PathValue("collection"); v == collection.Id {
+		identifier = v
+	} else if v, _ := e.Get(oauth2ServerCollectionPathKey).(string); v == collection.Id {
+		identifier = v
+	}
+	return "/api/collections/" + url.PathEscape(identifier)
 }
 
 type oauth2ServerPageData = systemui.OAuth2HostedData
 
 func oauth2ServerPageParams(e *core.RequestEvent, collection *core.Collection, client core.OAuth2ServerClient, params oauth2ServerAuthorizeParams) oauth2ServerPageData {
-	base := oauth2ServerCollectionAPIURL(collection)
+	base := oauth2ServerCollectionAPIURL(e, collection)
 	formAction := base + "/oauth2-server/authorize"
 	clientName := client.Name
 	if clientName == "" {

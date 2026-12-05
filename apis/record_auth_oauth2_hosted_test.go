@@ -65,7 +65,15 @@ func hostedTestForm() url.Values {
 func (s *oidcTestServer) hosted(method, path, body string, headers map[string]string, cookie *http.Cookie) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, hostedTestOrigin+path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if method == http.MethodPost {
+		// browsers always send the Origin header with posts
+		req.Header.Set("Origin", hostedTestOrigin)
+	}
 	for key, value := range headers {
+		if value == "" {
+			req.Header.Del(key)
+			continue
+		}
 		req.Header.Set(key, value)
 	}
 	if cookie != nil {
@@ -134,10 +142,32 @@ func TestHostedAuthorizationCookie(t *testing.T) {
 	assertHostedStatus(t, s.hosted(http.MethodPost, login, form.Encode(), nil, cookie), http.StatusBadRequest, "Sign in to continue")
 	form.Set("prompt", "none")
 	oauth2TestLocation(t, s.hosted(http.MethodGet, login+"?"+form.Encode(), "", nil, cookie), http.StatusSeeOther)
+	// a cross-site (or unknown) GET only asks to confirm
 	res = s.hosted(http.MethodGet, oauth2TestPath+"/logout", "", nil, cookie)
+	assertHostedStatus(t, res, http.StatusOK, "Sign out?")
+	if cleared := res.Result().Cookies(); len(cleared) != 0 {
+		t.Fatalf("Expected a cross-site logout to keep the session: %v", cleared)
+	}
+	res = s.hosted(http.MethodGet, oauth2TestPath+"/logout", "", map[string]string{"Sec-Fetch-Site": "cross-site"}, cookie)
+	assertHostedStatus(t, res, http.StatusOK, "Sign out?")
+	if cleared := res.Result().Cookies(); len(cleared) != 0 {
+		t.Fatalf("Expected a cross-site logout to keep the session: %v", cleared)
+	}
+	res = s.hosted(http.MethodGet, oauth2TestPath+"/logout", "", map[string]string{"Sec-Fetch-Site": "same-origin"}, cookie)
 	assertHostedStatus(t, res, http.StatusOK, "signed out")
-	if cleared := res.Result().Cookies(); len(cleared) != 1 || cleared[0].MaxAge >= 0 {
-		t.Fatalf("Expected logout to clear the session: %v", cleared)
+	cleared := res.Result().Cookies()
+	if len(cleared) != 2 {
+		t.Fatalf("Expected logout to clear the session for the name and id paths: %v", cleared)
+	}
+	paths := map[string]bool{}
+	for _, c := range cleared {
+		if c.MaxAge >= 0 {
+			t.Fatalf("Expected logout to clear the session: %v", cleared)
+		}
+		paths[c.Path] = true
+	}
+	if !paths[oauth2TestPath] || len(paths) != 2 {
+		t.Fatalf("Unexpected cleared cookie paths: %v", cleared)
 	}
 }
 

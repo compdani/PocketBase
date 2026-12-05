@@ -13,11 +13,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"ganigeorgiev.com/pocketbase/pocketbase/tests"
-	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/security"
 	"github.com/fxamacker/cbor/v2"
 )
 
@@ -355,6 +356,59 @@ func TestPasskeyLoginRejections(t *testing.T) {
 		if status, _ := s.jsonRequest(http.MethodPost, "/api/collections/users/auth-with-passkey", body, ""); status != 400 {
 			t.Fatalf("expected replay to fail, got %d", status)
 		}
+
+		// a new assertion (higher sign counter, so not a clone) over the used challenge
+		fresh := map[string]any{
+			"sessionId":  options["sessionId"],
+			"credential": authenticator.get(options["options"].(map[string]any)),
+		}
+		if status, _ := s.jsonRequest(http.MethodPost, "/api/collections/users/auth-with-passkey", fresh, ""); status != 400 {
+			t.Fatalf("expected a reused challenge to fail, got %d", status)
+		}
+
+		// and a new challenge still works
+		if status, data := s.passkeyLogin(authenticator); status != 200 {
+			t.Fatalf("expected a new challenge to work, got %d %v", status, data)
+		}
+	})
+
+	t.Run("starting a login stores nothing", func(t *testing.T) {
+		before, err := s.app.CountRecords(core.CollectionNamePasskeySessions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 5 {
+			if status, _ := s.jsonRequest(http.MethodPost, "/api/collections/users/request-passkey", nil, ""); status != 200 {
+				t.Fatalf("expected 200, got %d", status)
+			}
+		}
+		after, err := s.app.CountRecords(core.CollectionNamePasskeySessions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if before != after {
+			t.Fatalf("expected no stored login sessions, got %d -> %d", before, after)
+		}
+	})
+
+	t.Run("token signed with another key", func(t *testing.T) {
+		_, options := s.jsonRequest(http.MethodPost, "/api/collections/users/request-passkey", nil, "")
+		claims, err := security.ParseJWT(options["sessionId"].(string), testPasskeyLoginKey(mustFindUsers(t, s.app)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		delete(claims, "exp")
+		forged, err := security.NewJWT(claims, "not-the-collection-secret", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, _ := s.jsonRequest(http.MethodPost, "/api/collections/users/auth-with-passkey", map[string]any{
+			"sessionId":  forged,
+			"credential": authenticator.get(options["options"].(map[string]any)),
+		}, "")
+		if status != 400 {
+			t.Fatalf("expected a token signed with another key to fail, got %d", status)
+		}
 	})
 
 	t.Run("wrong origin", func(t *testing.T) {
@@ -376,13 +430,17 @@ func TestPasskeyLoginRejections(t *testing.T) {
 
 	t.Run("expired session", func(t *testing.T) {
 		_, options := s.jsonRequest(http.MethodPost, "/api/collections/users/request-passkey", nil, "")
-		sessionId := options["sessionId"].(string)
-		session, err := s.app.FindPasskeySessionById(sessionId)
+		collection, err := s.app.FindCollectionByNameOrId("users")
 		if err != nil {
 			t.Fatal(err)
 		}
-		session.SetRaw("created", types.NowDateTime().Add(-2*core.PasskeySessionDuration))
-		if err := s.app.Save(session); err != nil {
+		claims, err := security.ParseJWT(options["sessionId"].(string), testPasskeyLoginKey(collection))
+		if err != nil {
+			t.Fatal(err)
+		}
+		delete(claims, "exp")
+		sessionId, err := security.NewJWT(claims, testPasskeyLoginKey(collection), -time.Minute)
+		if err != nil {
 			t.Fatal(err)
 		}
 		status, _ := s.jsonRequest(http.MethodPost, "/api/collections/users/auth-with-passkey", map[string]any{
@@ -539,4 +597,18 @@ func TestPasskeyLoginMFA(t *testing.T) {
 	if authMethod != core.MFAMethodPasskey {
 		t.Fatalf("expected passkey auth method in hook, got %q", authMethod)
 	}
+}
+
+func mustFindUsers(t *testing.T, app core.App) *core.Collection {
+	t.Helper()
+	collection, err := app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return collection
+}
+
+// testPasskeyLoginKey mirrors the signing key of the passkey login tokens.
+func testPasskeyLoginKey(collection *core.Collection) string {
+	return collection.AuthToken.Secret + "passkeyLogin"
 }

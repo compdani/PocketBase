@@ -25,6 +25,12 @@
     {{if .ErrorTitle}}
         <h1>{{.ErrorTitle}}</h1>
         <p>{{.Error}}</p>
+        {{if .ConfirmLabel}}
+            <form action="{{.FormAction}}" method="post">
+                {{template "fields" .Fields}}
+                <button type="submit">{{.ConfirmLabel}}</button>
+            </form>
+        {{end}}
     {{else}}
         <h1>{{if .MFA}}Additional verification{{else}}Sign in to {{.AppName}}{{end}}</h1>
         <p>Continue to {{.ClientName}}.</p>
@@ -88,7 +94,7 @@
         error.textContent = message;
         error.hidden = false;
     }
-    async function requestOptions(url, data) {
+    async function postJSON(url, data) {
         const response = await fetch(url, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -108,7 +114,7 @@
             const value = Array.from(new Uint8Array(buffer), (byte) => String.fromCharCode(byte)).join("");
             return btoa(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
         }
-        function requestOptions(options) {
+        function parseRequestOptions(options) {
             if (PublicKeyCredential.parseRequestOptionsFromJSON) {
                 return PublicKeyCredential.parseRequestOptionsFromJSON(options);
             }
@@ -139,8 +145,8 @@
         button.addEventListener("click", async () => {
             button.disabled = true;
             try {
-                const { sessionId, options } = await requestOptions(passkey.dataset.requestUrl, {});
-                const publicKey = requestOptions(options.publicKey);
+                const { sessionId, options } = await postJSON(passkey.dataset.requestUrl, {});
+                const publicKey = parseRequestOptions(options.publicKey);
                 const credential = await navigator.credentials.get({ publicKey });
                 passkey.elements.passkey_session.value = sessionId;
                 passkey.elements.passkey_credential.value = JSON.stringify(serialize(credential));
@@ -161,7 +167,7 @@
             if (!email.reportValidity()) return;
             send.disabled = true;
             try {
-                const result = await requestOptions(otp.dataset.requestUrl, { email: email.value });
+                const result = await postJSON(otp.dataset.requestUrl, { email: email.value });
                 otp.elements.otpId.value = result.otpId;
                 document.getElementById("otp-code").hidden = false;
                 document.getElementById("submit-otp").disabled = false;

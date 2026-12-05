@@ -1,17 +1,22 @@
 package apis
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"unicode/utf8"
 
+	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/router"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/security"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 // Usernameless passkey (WebAuthn discoverable credential) authentication.
@@ -333,6 +338,10 @@ func recordConfirmPasskeyRegistration(e *core.RequestEvent) error {
 // -------------------------------------------------------------------
 
 // beginPasskeyLogin starts a usernameless (discoverable credential) login ceremony.
+//
+// The login can be started by anyone, so its challenge isn't stored: the session id
+// is a short-lived token signed with the collection auth secret. Only a successful
+// login writes to the database (see [markPasskeyLoginChallengeUsed]).
 func beginPasskeyLogin(app core.App, collection *core.Collection) (*passkeyOptionsResponse, error) {
 	wa, err := newPasskeyWebAuthn(app, collection)
 	if err != nil {
@@ -344,12 +353,90 @@ func beginPasskeyLogin(app core.App, collection *core.Collection) (*passkeyOptio
 		return nil, err
 	}
 
-	sessionId, err := savePasskeySession(app, collection, "", core.PasskeySessionKindLogin, data)
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+
+	sessionId, err := security.NewJWT(jwt.MapClaims{
+		"type":         passkeyLoginTokenType,
+		"collectionId": collection.Id,
+		"data":         string(raw),
+	}, passkeyLoginTokenKey(collection), core.PasskeySessionDuration)
 	if err != nil {
 		return nil, err
 	}
 
 	return &passkeyOptionsResponse{SessionId: sessionId, Options: assertion}, nil
+}
+
+const (
+	passkeyLoginTokenType = "passkeyLogin"
+
+	// passkeySessionKindLoginUsed marks the challenge of a completed login
+	// (the row is kept until the login token expires to prevent replays).
+	passkeySessionKindLoginUsed = "loginUsed"
+)
+
+func passkeyLoginTokenKey(collection *core.Collection) string {
+	return collection.AuthToken.Secret + passkeyLoginTokenType
+}
+
+// parsePasskeyLoginSession verifies the login token created by [beginPasskeyLogin].
+func parsePasskeyLoginSession(collection *core.Collection, token string) (webauthn.SessionData, error) {
+	var data webauthn.SessionData
+
+	if token == "" {
+		return data, errPasskeyFailed
+	}
+
+	claims, err := security.ParseJWT(token, passkeyLoginTokenKey(collection))
+	if err != nil {
+		return data, errPasskeyFailed
+	}
+
+	if claims["type"] != passkeyLoginTokenType || claims["collectionId"] != collection.Id {
+		return data, errPasskeyFailed
+	}
+
+	raw, _ := claims["data"].(string)
+	if err := json.Unmarshal([]byte(raw), &data); err != nil || data.Challenge == "" {
+		return data, errPasskeyFailed
+	}
+
+	return data, nil
+}
+
+// markPasskeyLoginChallengeUsed records the challenge of a successful login
+// and fails if it was already used.
+func markPasskeyLoginChallengeUsed(txApp core.App, collection *core.Collection, recordId string, challenge string) error {
+	hash := sha256.Sum256([]byte(challenge))
+	key := hex.EncodeToString(hash[:])
+
+	used, err := txApp.CountRecords(
+		core.CollectionNamePasskeySessions,
+		dbx.HashExp{"collectionRef": collection.Id, "kind": passkeySessionKindLoginUsed},
+		dbx.NewExp("json_extract([[data]], '$.challenge') = {:challenge}", dbx.Params{"challenge": key}),
+	)
+	if err != nil {
+		return err
+	}
+	if used > 0 {
+		return errors.Join(errPasskeyFailed, errors.New("the passkey challenge was already used"))
+	}
+
+	raw, err := json.Marshal(map[string]string{"challenge": key})
+	if err != nil {
+		return err
+	}
+
+	session := core.NewPasskeySession(txApp)
+	session.SetCollectionRef(collection.Id)
+	session.SetRecordRef(recordId)
+	session.SetKind(passkeySessionKindLoginUsed)
+	session.SetData(raw)
+
+	return txApp.Save(session)
 }
 
 func recordRequestPasskey(e *core.RequestEvent) error {
@@ -368,7 +455,7 @@ func recordRequestPasskey(e *core.RequestEvent) error {
 
 // verifyPasskeyLogin verifies the assertion and returns the matching auth record.
 func verifyPasskeyLogin(e *core.RequestEvent, collection *core.Collection, form *passkeyCredentialForm) (*core.Record, error) {
-	data, err := consumePasskeySession(e.App, collection, form.SessionId, core.PasskeySessionKindLogin, "")
+	data, err := parsePasskeyLoginSession(collection, form.SessionId)
 	if err != nil {
 		return nil, err
 	}
@@ -420,6 +507,11 @@ func verifyPasskeyLogin(e *core.RequestEvent, collection *core.Collection, form 
 
 		if credential.Authenticator.CloneWarning {
 			return errors.Join(errPasskeyFailed, errors.New("possibly cloned authenticator (sign counter went backwards)"))
+		}
+
+		// single use challenge (only a verified login is recorded)
+		if err := markPasskeyLoginChallengeUsed(txApp, collection, record.Id, data.Challenge); err != nil {
+			return err
 		}
 
 		// persist the updated sign counter and flags

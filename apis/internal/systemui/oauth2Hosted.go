@@ -29,6 +29,10 @@ type OAuth2HostedData struct {
 	Fields          map[string]string
 	Providers       []OAuth2HostedProvider
 	ScriptNonce     string
+
+	// ConfirmLabel renders (with ErrorTitle) a confirmation form that posts
+	// Fields to FormAction.
+	ConfirmLabel string
 }
 
 func RenderOAuth2Hosted(data OAuth2HostedData) (string, error) {

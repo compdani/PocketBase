@@ -41,7 +41,11 @@ func (c PasskeyConfig) Validate() error {
 	}
 
 	return validation.ValidateStruct(&c,
-		validation.Field(&c.RPID, validation.When(c.RPID != "localhost" && net.ParseIP(c.RPID) == nil, is.Domain)),
+		validation.Field(&c.RPID,
+			// custom origins can be checked against the relying party only when it is set
+			// (the application URL fallback could later reject them at runtime)
+			validation.When(len(c.Origins) > 0, validation.Required),
+			validation.When(c.RPID != "localhost" && net.ParseIP(c.RPID) == nil, is.Domain)),
 		validation.Field(&c.RPName, validation.Length(0, 255)),
 		validation.Field(&c.Origins, validation.Each(validation.By(c.checkOrigin))),
 	)
