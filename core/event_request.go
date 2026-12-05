@@ -156,6 +156,7 @@ const (
 	RequestInfoContextProtectedFile = "protectedFile"
 	RequestInfoContextBatch         = "batch"
 	RequestInfoContextOAuth2        = "oauth2"
+	RequestInfoContextPasskey       = "passkey"
 	RequestInfoContextOTP           = "otp"
 	RequestInfoContextPasswordAuth  = "password"
 )

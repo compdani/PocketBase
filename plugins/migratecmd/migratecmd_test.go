@@ -160,6 +160,12 @@ migrate((app) => {
       "enabled": false,
       "length": 8
     },
+    "passkey": {
+      "enabled": false,
+      "origins": [],
+      "rpId": "",
+      "rpName": ""
+    },
     "passwordAuth": {
       "enabled": true,
       "identityFields": [
@@ -341,6 +347,12 @@ func init() {
 				},
 				"enabled": false,
 				"length": 8
+			},
+			"passkey": {
+				"enabled": false,
+				"origins": [],
+				"rpId": "",
+				"rpName": ""
 			},
 			"passwordAuth": {
 				"enabled": true,
@@ -613,6 +625,12 @@ migrate((app) => {
       "enabled": false,
       "length": 8
     },
+    "passkey": {
+      "enabled": false,
+      "origins": [],
+      "rpId": "",
+      "rpName": ""
+    },
     "passwordAuth": {
       "enabled": true,
       "identityFields": [
@@ -797,6 +815,12 @@ func init() {
 				},
 				"enabled": false,
 				"length": 8
+			},
+			"passkey": {
+				"enabled": false,
+				"origins": [],
+				"rpId": "",
+				"rpName": ""
 			},
 			"passwordAuth": {
 				"enabled": true,

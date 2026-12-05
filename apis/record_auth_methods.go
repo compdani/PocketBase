@@ -21,6 +21,10 @@ type mfaResponse struct {
 	Duration int64 `json:"duration"` // in seconds
 }
 
+type passkeyResponse struct {
+	Enabled bool `json:"enabled"`
+}
+
 type passwordResponse struct {
 	IdentityFields []string `json:"identityFields"`
 	Enabled        bool     `json:"enabled"`
@@ -55,6 +59,8 @@ type authMethodsResponse struct {
 	OAuth2   oauth2Response   `json:"oauth2"`
 	MFA      mfaResponse      `json:"mfa"`
 	OTP      otpResponse      `json:"otp"`
+
+	Passkey passkeyResponse `json:"passkey"`
 
 	// legacy fields
 	// @todo remove after dropping v0.22 support
@@ -96,6 +102,7 @@ func recordAuthMethods(e *core.RequestEvent) error {
 		OTP: otpResponse{
 			Enabled: collection.OTP.Enabled,
 		},
+		Passkey: passkeyResponse{Enabled: collection.Passkey.Enabled && collection.Name != core.CollectionNameSuperusers},
 		MFA: mfaResponse{
 			Enabled: collection.MFA.Enabled,
 		},

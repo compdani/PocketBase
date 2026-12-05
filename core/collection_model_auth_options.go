@@ -125,6 +125,9 @@ type collectionAuthOptions struct {
 	// and which OAuth2 providers are allowed.
 	OAuth2 OAuth2Config `form:"oauth2" json:"oauth2"`
 
+	// Passkey configures usernameless WebAuthn authentication.
+	Passkey PasskeyConfig `form:"passkey" json:"passkey"`
+
 	// PasswordAuth defines options related to the collection password authentication.
 	PasswordAuth PasswordAuthConfig `form:"passwordAuth" json:"passwordAuth"`
 
@@ -165,6 +168,7 @@ func (o *collectionAuthOptions) validate(cv *collectionValidator) error {
 		validation.Field(&o.AuthAlert),
 		validation.Field(&o.PasswordAuth),
 		validation.Field(&o.OAuth2),
+		validation.Field(&o.Passkey),
 		validation.Field(&o.OTP),
 		validation.Field(&o.MFA),
 		validation.Field(&o.AuthToken),
@@ -195,6 +199,9 @@ func (o *collectionAuthOptions) validate(cv *collectionValidator) error {
 		if o.OTP.Enabled {
 			authsEnabled++
 		}
+		if o.Passkey.Enabled {
+			authsEnabled++
+		}
 		if authsEnabled < 2 {
 			return validation.Errors{
 				"mfa": validation.Errors{
@@ -219,6 +226,14 @@ func (o *collectionAuthOptions) validate(cv *collectionValidator) error {
 					}
 				}
 			}
+		}
+	}
+
+	if o.Passkey.Enabled && cv.new.Name == CollectionNameSuperusers {
+		return validation.Errors{
+			"passkey": validation.Errors{
+				"enabled": validation.NewError("validation_passkey_superusers", "Passkeys are not supported for the superusers collection."),
+			},
 		}
 	}
 

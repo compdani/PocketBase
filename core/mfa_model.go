@@ -12,6 +12,7 @@ import (
 const (
 	MFAMethodPassword = "password"
 	MFAMethodOAuth2   = "oauth2"
+	MFAMethodPasskey  = "passkey"
 	MFAMethodOTP      = "otp"
 )
 

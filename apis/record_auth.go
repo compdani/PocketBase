@@ -68,6 +68,8 @@ func bindRecordAuthApi(app core.App, rg *router.RouterGroup[*core.RequestEvent])
 	).Unbind(DefaultRejectUnknownTokenMiddlewareId)
 
 	sub.POST("/impersonate/{id}", recordAuthImpersonate).Bind(RequireSuperuserAuth())
+
+	bindRecordAuthPasskeyApi(sub)
 }
 
 func findAuthCollection(e *core.RequestEvent) (*core.Collection, error) {

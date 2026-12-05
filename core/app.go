@@ -546,6 +546,22 @@ type App interface {
 	// DeleteExpiredOTPs deletes the expired OTPs for all auth collections.
 	DeleteExpiredOTPs() error
 
+	// FindPasskeyByCredentialId returns the passkey with the provided raw WebAuthn credential id.
+	FindPasskeyByCredentialId(credentialId []byte) (*Passkey, error)
+
+	// FindAllPasskeysByRecord returns all passkeys registered for the provided auth record.
+	FindAllPasskeysByRecord(authRecord *Record) ([]*Passkey, error)
+
+	// FindPasskeySessionById returns a single pending passkey ceremony by its id.
+	FindPasskeySessionById(id string) (*PasskeySession, error)
+
+	// ConsumePasskeySession atomically deletes the provided passkey ceremony
+	// and reports whether this call was the one that consumed it.
+	ConsumePasskeySession(m *PasskeySession) (bool, error)
+
+	// DeleteExpiredPasskeySessions deletes the abandoned passkey ceremonies.
+	DeleteExpiredPasskeySessions() error
+
 	// ---------------------------------------------------------------
 
 	// FindAllAuthOriginsByRecord returns all AuthOrigin models linked to the provided auth record (in DESC order).
