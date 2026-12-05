@@ -36,7 +36,7 @@ const RealtimeClientIPKey = "pbRealtimeClientIP"
 func bindRealtimeApi(app core.App, rg *router.RouterGroup[*core.RequestEvent]) {
 	sub := rg.Group("/realtime")
 	sub.GET("", realtimeConnect).Bind(SkipSuccessActivityLog())
-	sub.POST("", realtimeSetSubscriptions)
+	sub.POST("", realtimeSetSubscriptions).Unbind(DefaultRejectUnknownTokenMiddlewareId)
 
 	bindRealtimeEvents(app)
 }
@@ -186,6 +186,13 @@ func realtimeSetSubscriptions(e *core.RequestEvent) error {
 	form := new(realtimeSubscribeForm)
 
 	err := e.BindBody(form)
+
+	// A standalone OAuth2 subscription is part of sign-in and doesn't use request auth.
+	if err != nil || len(form.Subscriptions) != 1 || form.Subscriptions[0] != oauth2SubscriptionTopic {
+		if tokenErr := checkUnknownToken(e); tokenErr != nil {
+			return tokenErr
+		}
+	}
 	if err != nil {
 		return e.BadRequestError("", err)
 	}

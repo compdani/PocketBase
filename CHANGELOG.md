@@ -1,6 +1,7 @@
 ## Unreleased
 
 - Added dashboard extension pages for the Settings sidebar and the top navigation. Dashboard extension scripts reload on each visit.
+- Sign-in, account recovery, and the OAuth2 realtime subscription accept requests with an expired or invalid stored token.
 
 ## v0.43.0
 
