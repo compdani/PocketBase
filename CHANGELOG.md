@@ -3,6 +3,7 @@
 - Added dashboard extension pages for the Settings sidebar and the top navigation. Dashboard extension scripts reload on each visit.
 - Sign-in, account recovery, and the OAuth2 realtime subscription accept requests with an expired or invalid stored token.
 - Added discoverable WebAuthn passkeys for auth collections, including enrollment, sign-in, and credential management.
+- Auth collections can act as OAuth2 and OpenID Connect providers with discovery, PKCE, and dynamic client registration.
 
 ## v0.43.0
 

@@ -562,6 +562,19 @@ type App interface {
 	// DeleteExpiredPasskeySessions deletes the abandoned passkey ceremonies.
 	DeleteExpiredPasskeySessions() error
 
+	// FindOAuth2CodeByCode returns the pending OAuth2 server authorization code matching the raw code.
+	FindOAuth2CodeByCode(code string) (*OAuth2Code, error)
+
+	// ConsumeOAuth2Code atomically deletes the provided authorization code
+	// and reports whether this call was the one that consumed it.
+	ConsumeOAuth2Code(m *OAuth2Code) (bool, error)
+
+	// DeleteAllOAuth2CodesByRecord deletes all pending authorization codes issued for the provided auth record.
+	DeleteAllOAuth2CodesByRecord(authRecord *Record) error
+
+	// DeleteExpiredOAuth2Codes deletes the expired authorization codes for all auth collections.
+	DeleteExpiredOAuth2Codes() error
+
 	// ---------------------------------------------------------------
 
 	// FindAllAuthOriginsByRecord returns all AuthOrigin models linked to the provided auth record (in DESC order).

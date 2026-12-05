@@ -1,6 +1,7 @@
 import { emailTemplateAccordion } from "./emailTemplateAccordion";
 import { mfaAccordion } from "./mfaAccordion";
 import { oauth2Accordion } from "./oauth2Accordion";
+import { oauth2ServerAccordion } from "./oauth2ServerAccordion";
 import { otpAccordion } from "./otpAccordion";
 import { passkeyAccordion } from "./passkeyAccordion";
 import { passwordAuthAccordion } from "./passwordAuthAccordion";
@@ -89,6 +90,11 @@ export function collectionAuthOptionsTab(upsertData) {
                 { className: "col-12" },
                 t.div({ className: "section-heading" }, t.strong(null, "Other")),
                 tokenOptionsAccordion(upsertData.collection),
+                () => {
+                    if (upsertData.originalCollection?.name !== "_superusers") {
+                        return oauth2ServerAccordion(upsertData.collection);
+                    }
+                },
             ),
         ),
     );

@@ -151,6 +151,18 @@ migrate((app) => {
         "username": ""
       }
     },
+    "oauth2Server": {
+      "clients": [],
+      "codeDuration": 120,
+      "enabled": false,
+      "issuerURL": "",
+      "registration": {
+        "allowedRedirectHosts": [],
+        "enabled": false,
+        "rateLimit": 0
+      },
+      "rootDiscovery": false
+    },
     "otp": {
       "duration": 180,
       "emailTemplate": {
@@ -338,6 +350,18 @@ func init() {
 					"name": "",
 					"username": ""
 				}
+			},
+			"oauth2Server": {
+				"clients": [],
+				"codeDuration": 120,
+				"enabled": false,
+				"issuerURL": "",
+				"registration": {
+					"allowedRedirectHosts": [],
+					"enabled": false,
+					"rateLimit": 0
+				},
+				"rootDiscovery": false
 			},
 			"otp": {
 				"duration": 180,
@@ -616,6 +640,18 @@ migrate((app) => {
         "username": ""
       }
     },
+    "oauth2Server": {
+      "clients": [],
+      "codeDuration": 120,
+      "enabled": false,
+      "issuerURL": "",
+      "registration": {
+        "allowedRedirectHosts": [],
+        "enabled": false,
+        "rateLimit": 0
+      },
+      "rootDiscovery": false
+    },
     "otp": {
       "duration": 180,
       "emailTemplate": {
@@ -806,6 +842,18 @@ func init() {
 					"name": "",
 					"username": ""
 				}
+			},
+			"oauth2Server": {
+				"clients": [],
+				"codeDuration": 120,
+				"enabled": false,
+				"issuerURL": "",
+				"registration": {
+					"allowedRedirectHosts": [],
+					"enabled": false,
+					"rateLimit": 0
+				},
+				"rootDiscovery": false
 			},
 			"otp": {
 				"duration": 180,

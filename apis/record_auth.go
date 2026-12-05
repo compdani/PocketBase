@@ -70,6 +70,7 @@ func bindRecordAuthApi(app core.App, rg *router.RouterGroup[*core.RequestEvent])
 	sub.POST("/impersonate/{id}", recordAuthImpersonate).Bind(RequireSuperuserAuth())
 
 	bindRecordAuthPasskeyApi(sub)
+	bindRecordAuthOAuth2ServerApi(sub)
 }
 
 func findAuthCollection(e *core.RequestEvent) (*core.Collection, error) {
