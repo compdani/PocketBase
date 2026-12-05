@@ -1,3 +1,7 @@
+## Unreleased
+
+- Added dashboard extension pages for the Settings sidebar and the top navigation. Dashboard extension scripts reload on each visit.
+
 ## v0.43.0
 
 - Added new `app.Context()` and `app.WithContext(ctx)` methods to normalize how `context.Context` is passed to the `core.App` related methods ([#8374](https://ganigeorgiev.com/pocketbase/discussions/8374)).
