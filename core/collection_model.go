@@ -569,6 +569,8 @@ func (m Collection) MarshalJSON() ([]byte, error) {
 		alias.PasswordResetToken.Secret = ""
 		alias.EmailChangeToken.Secret = ""
 		alias.VerificationToken.Secret = ""
+		alias.OAuth2Server.SigningKey = ""
+		alias.OAuth2Server.Clients = RedactedOAuth2ServerClients(alias.OAuth2Server.Clients)
 
 		if alias.OAuth2.Providers == nil {
 			// ensure that it is always returned as array
@@ -734,6 +736,12 @@ func onCollectionDeleteExecute(e *CollectionEvent) error {
 			}
 		}
 
+		if e.Collection.IsAuth() && txApp.HasTable("_oauth2ServerClients") {
+			if _, err := txApp.NonconcurrentDB().Delete("_oauth2ServerClients", dbx.HashExp{"collectionRef": e.Collection.Id}).Execute(); err != nil {
+				return err
+			}
+		}
+
 		// delete
 		return e.Next()
 	})
@@ -850,6 +858,12 @@ func onCollectionSaveExecute(e *CollectionEvent) error {
 			e.App.Logger().Warn("Failed to reload collections cache", "error", err)
 		}
 	}()
+
+	if e.Collection.IsAuth() {
+		if err := e.Collection.OAuth2Server.PrepareSecrets(); err != nil {
+			return err
+		}
+	}
 
 	var oldCollection *Collection
 	if !e.Collection.IsNew() {

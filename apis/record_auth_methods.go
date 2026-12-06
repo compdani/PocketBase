@@ -21,6 +21,10 @@ type mfaResponse struct {
 	Duration int64 `json:"duration"` // in seconds
 }
 
+type passkeyResponse struct {
+	Enabled bool `json:"enabled"`
+}
+
 type passwordResponse struct {
 	IdentityFields []string `json:"identityFields"`
 	Enabled        bool     `json:"enabled"`
@@ -55,6 +59,8 @@ type authMethodsResponse struct {
 	OAuth2   oauth2Response   `json:"oauth2"`
 	MFA      mfaResponse      `json:"mfa"`
 	OTP      otpResponse      `json:"otp"`
+
+	Passkey passkeyResponse `json:"passkey"`
 
 	// legacy fields
 	// @todo remove after dropping v0.22 support
@@ -96,6 +102,7 @@ func recordAuthMethods(e *core.RequestEvent) error {
 		OTP: otpResponse{
 			Enabled: collection.OTP.Enabled,
 		},
+		Passkey: passkeyResponse{Enabled: collection.Passkey.Enabled && collection.Name != core.CollectionNameSuperusers},
 		MFA: mfaResponse{
 			Enabled: collection.MFA.Enabled,
 		},
@@ -114,7 +121,18 @@ func recordAuthMethods(e *core.RequestEvent) error {
 		result.MFA.Duration = collection.MFA.Duration
 	}
 
+	ssoInfo, hasSSO := oauth2ServerSSOProviderInfo(e, collection)
+	if collection.OAuth2Server.Enabled && collection.OAuth2Server.Popup.Enabled {
+		e.Response.Header().Set("Cache-Control", "no-store")
+		e.Response.Header().Add("Vary", "Origin")
+		e.Response.Header().Add("Vary", "Sec-Fetch-Site")
+	}
+
 	if !collection.OAuth2.Enabled {
+		if hasSSO {
+			result.OAuth2.Enabled = true
+			result.OAuth2.Providers = append(result.OAuth2.Providers, ssoInfo)
+		}
 		result.fillLegacyFields()
 
 		return e.JSON(http.StatusOK, result)
@@ -171,6 +189,10 @@ func recordAuthMethods(e *core.RequestEvent) error {
 		info.AuthUrl = info.AuthURL
 
 		result.OAuth2.Providers = append(result.OAuth2.Providers, info)
+	}
+
+	if hasSSO {
+		result.OAuth2.Providers = append(result.OAuth2.Providers, ssoInfo)
 	}
 
 	result.fillLegacyFields()

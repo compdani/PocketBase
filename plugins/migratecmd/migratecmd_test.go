@@ -151,6 +151,23 @@ migrate((app) => {
         "username": ""
       }
     },
+    "oauth2Server": {
+      "clients": [],
+      "codeDuration": 120,
+      "enabled": false,
+      "issuerURL": "",
+      "popup": {
+        "enabled": false,
+        "origins": []
+      },
+      "registration": {
+        "allowedRedirectHosts": [],
+        "enabled": false,
+        "rateLimit": 0
+      },
+      "rootDiscovery": false,
+      "sessionDuration": 0
+    },
     "otp": {
       "duration": 180,
       "emailTemplate": {
@@ -159,6 +176,12 @@ migrate((app) => {
       },
       "enabled": false,
       "length": 8
+    },
+    "passkey": {
+      "enabled": false,
+      "origins": [],
+      "rpId": "",
+      "rpName": ""
     },
     "passwordAuth": {
       "enabled": true,
@@ -333,6 +356,23 @@ func init() {
 					"username": ""
 				}
 			},
+			"oauth2Server": {
+				"clients": [],
+				"codeDuration": 120,
+				"enabled": false,
+				"issuerURL": "",
+				"popup": {
+					"enabled": false,
+					"origins": []
+				},
+				"registration": {
+					"allowedRedirectHosts": [],
+					"enabled": false,
+					"rateLimit": 0
+				},
+				"rootDiscovery": false,
+				"sessionDuration": 0
+			},
 			"otp": {
 				"duration": 180,
 				"emailTemplate": {
@@ -341,6 +381,12 @@ func init() {
 				},
 				"enabled": false,
 				"length": 8
+			},
+			"passkey": {
+				"enabled": false,
+				"origins": [],
+				"rpId": "",
+				"rpName": ""
 			},
 			"passwordAuth": {
 				"enabled": true,
@@ -604,6 +650,23 @@ migrate((app) => {
         "username": ""
       }
     },
+    "oauth2Server": {
+      "clients": [],
+      "codeDuration": 120,
+      "enabled": false,
+      "issuerURL": "",
+      "popup": {
+        "enabled": false,
+        "origins": []
+      },
+      "registration": {
+        "allowedRedirectHosts": [],
+        "enabled": false,
+        "rateLimit": 0
+      },
+      "rootDiscovery": false,
+      "sessionDuration": 0
+    },
     "otp": {
       "duration": 180,
       "emailTemplate": {
@@ -612,6 +675,12 @@ migrate((app) => {
       },
       "enabled": false,
       "length": 8
+    },
+    "passkey": {
+      "enabled": false,
+      "origins": [],
+      "rpId": "",
+      "rpName": ""
     },
     "passwordAuth": {
       "enabled": true,
@@ -789,6 +858,23 @@ func init() {
 					"username": ""
 				}
 			},
+			"oauth2Server": {
+				"clients": [],
+				"codeDuration": 120,
+				"enabled": false,
+				"issuerURL": "",
+				"popup": {
+					"enabled": false,
+					"origins": []
+				},
+				"registration": {
+					"allowedRedirectHosts": [],
+					"enabled": false,
+					"rateLimit": 0
+				},
+				"rootDiscovery": false,
+				"sessionDuration": 0
+			},
 			"otp": {
 				"duration": 180,
 				"emailTemplate": {
@@ -797,6 +883,12 @@ func init() {
 				},
 				"enabled": false,
 				"length": 8
+			},
+			"passkey": {
+				"enabled": false,
+				"origins": [],
+				"rpId": "",
+				"rpName": ""
 			},
 			"passwordAuth": {
 				"enabled": true,

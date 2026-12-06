@@ -13,6 +13,9 @@ import (
 // note: don't run in parallel to avoid conflicts with the ui.DistDirFS nil test
 func TestUIExtensions_Mainjs(t *testing.T) {
 	successAfterTestFunc := func(t testing.TB, app *tests.TestApp, res *http.Response) {
+		if cacheControl := res.Header.Get("Cache-Control"); cacheControl != "no-store" {
+			t.Fatalf("Expected Cache-Control no-store, got %q", cacheControl)
+		}
 		expected := "text/javascript"
 		if ct := res.Header.Get("content-type"); ct != expected {
 			t.Fatalf("Expected response Content-Type %q, got %q", expected, ct)
@@ -47,7 +50,7 @@ func TestUIExtensions_Mainjs(t *testing.T) {
 		{
 			Name:            "no extensions",
 			Method:          http.MethodGet,
-			URL:             "/_/extensions.js",
+			URL:             "/_/extensions.js?v=2",
 			AfterTestFunc:   successAfterTestFunc,
 			ExpectedStatus:  200,
 			ExpectedContent: []string{},

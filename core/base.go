@@ -1547,6 +1547,8 @@ func (app *BaseApp) registerBaseHooks() {
 	app.registerSuperuserHooks()
 	app.registerExternalAuthHooks()
 	app.registerMFAHooks()
+	app.registerPasskeyHooks()
+	app.registerOAuth2CodeHooks()
 	app.registerOTPHooks()
 	app.registerAuthOriginHooks()
 	app.registerNotifyWatcherHooks()

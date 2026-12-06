@@ -57,6 +57,7 @@ func (m *Collection) setDefaultAuthOptions() {
 			Enabled:       true,
 			EmailTemplate: defaultAuthAlertTemplate,
 		},
+		OAuth2Server: OAuth2ServerConfig{CodeDuration: DefaultOAuth2ServerCodeDuration},
 		PasswordAuth: PasswordAuthConfig{
 			Enabled:        true,
 			IdentityFields: []string{FieldNameEmail},
@@ -125,6 +126,11 @@ type collectionAuthOptions struct {
 	// and which OAuth2 providers are allowed.
 	OAuth2 OAuth2Config `form:"oauth2" json:"oauth2"`
 
+	// Passkey configures usernameless WebAuthn authentication.
+	Passkey PasskeyConfig `form:"passkey" json:"passkey"`
+
+	OAuth2Server OAuth2ServerConfig `form:"oauth2Server" json:"oauth2Server"`
+
 	// PasswordAuth defines options related to the collection password authentication.
 	PasswordAuth PasswordAuthConfig `form:"passwordAuth" json:"passwordAuth"`
 
@@ -150,6 +156,10 @@ type collectionAuthOptions struct {
 }
 
 func (o *collectionAuthOptions) validate(cv *collectionValidator) error {
+	o.OAuth2Server.RestoreSecrets(cv.original.OAuth2Server.Clients)
+	if o.OAuth2Server.SigningKey == "" {
+		o.OAuth2Server.SigningKey = cv.original.OAuth2Server.SigningKey
+	}
 	err := validation.ValidateStruct(o,
 		validation.Field(
 			&o.AuthRule,
@@ -165,6 +175,8 @@ func (o *collectionAuthOptions) validate(cv *collectionValidator) error {
 		validation.Field(&o.AuthAlert),
 		validation.Field(&o.PasswordAuth),
 		validation.Field(&o.OAuth2),
+		validation.Field(&o.Passkey),
+		validation.Field(&o.OAuth2Server),
 		validation.Field(&o.OTP),
 		validation.Field(&o.MFA),
 		validation.Field(&o.AuthToken),
@@ -195,6 +207,9 @@ func (o *collectionAuthOptions) validate(cv *collectionValidator) error {
 		if o.OTP.Enabled {
 			authsEnabled++
 		}
+		if o.Passkey.Enabled {
+			authsEnabled++
+		}
 		if authsEnabled < 2 {
 			return validation.Errors{
 				"mfa": validation.Errors{
@@ -219,6 +234,22 @@ func (o *collectionAuthOptions) validate(cv *collectionValidator) error {
 					}
 				}
 			}
+		}
+	}
+
+	if o.OAuth2Server.Enabled && cv.new.Name == CollectionNameSuperusers {
+		return validation.Errors{
+			"oauth2Server": validation.Errors{
+				"enabled": validation.NewError("validation_oauth2_server_superusers", "The superusers collection cannot act as an OAuth2 server."),
+			},
+		}
+	}
+
+	if o.Passkey.Enabled && cv.new.Name == CollectionNameSuperusers {
+		return validation.Errors{
+			"passkey": validation.Errors{
+				"enabled": validation.NewError("validation_passkey_superusers", "Passkeys are not supported for the superusers collection."),
+			},
 		}
 	}
 

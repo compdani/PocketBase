@@ -80,8 +80,13 @@ func recordAuthResponse(e *core.RequestEvent, authRecord *core.Record, token str
 			return err
 		}
 
+		hosted, _ := e.Get(oauth2HostedAuthKey).(*oauth2HostedAuth)
+
 		// require additional authentication
 		if mfaId != "" {
+			if hosted != nil {
+				return hosted.next(e.RequestEvent, e.Record, e.AuthMethod, mfaId)
+			}
 			// eagerly write the mfa response and return an err so that
 			// external middlewars are aware that the auth response requires an extra step
 			e.JSON(http.StatusUnauthorized, map[string]string{
@@ -122,6 +127,12 @@ func recordAuthResponse(e *core.RequestEvent, authRecord *core.Record, token str
 			if err = authAlert(e.RequestEvent, e.Record); err != nil {
 				e.App.Logger().Warn("[recordAuthResponse] Failed to send login alert", "error", err)
 			}
+		}
+
+		if hosted != nil {
+			return execAfterSuccessTx(true, e.App, func() error {
+				return hosted.next(e.RequestEvent, e.Record, e.AuthMethod, "")
+			})
 		}
 
 		result := struct {
@@ -191,25 +202,35 @@ func checkMFA(e *core.RequestEvent, authRecord *core.Record, currentAuthMethod s
 		return "", nil
 	}
 
-	ok, err := wantsMFA(e, authRecord)
-	if err != nil {
-		return "", e.BadRequestError("Failed to authenticate.", fmt.Errorf("MFA rule failure: %w", err))
-	}
-	if !ok {
-		return "", nil // no mfa needed for this auth record
+	hosted, _ := e.Get(oauth2HostedAuthKey).(*oauth2HostedAuth)
+	if hosted == nil || hosted.mfa == nil {
+		ok, err := wantsMFA(e, authRecord)
+		if err != nil {
+			return "", e.BadRequestError("Failed to authenticate.", fmt.Errorf("MFA rule failure: %w", err))
+		}
+		if !ok {
+			return "", nil
+		}
 	}
 
-	// read the mfaId either from the qyery params or request body
-	mfaId := e.Request.URL.Query().Get("mfaId")
-	if mfaId == "" {
-		// check the body
-		data := struct {
-			MfaId string `form:"mfaId" json:"mfaId" xml:"mfaId"`
-		}{}
-		if err := e.BindBody(&data); err != nil {
-			return "", firstApiError(err, e.BadRequestError("Failed to read MFA Id", err))
+	// read the mfaId either from the query params or request body
+	var mfaId string
+	if hosted != nil {
+		if hosted.mfa != nil {
+			mfaId = hosted.mfa.Id
 		}
-		mfaId = data.MfaId
+	} else {
+		mfaId = e.Request.URL.Query().Get("mfaId")
+		if mfaId == "" {
+			// check the body
+			data := struct {
+				MfaId string `form:"mfaId" json:"mfaId" xml:"mfaId"`
+			}{}
+			if err := e.BindBody(&data); err != nil {
+				return "", firstApiError(err, e.BadRequestError("Failed to read MFA Id", err))
+			}
+			mfaId = data.MfaId
+		}
 	}
 
 	// first-time auth
@@ -248,6 +269,23 @@ func checkMFA(e *core.RequestEvent, authRecord *core.Record, currentAuthMethod s
 
 	if mfa.Method() == currentAuthMethod {
 		return "", e.BadRequestError("A different authentication method is required.", nil)
+	}
+
+	if hosted != nil {
+		// Two second-factor requests can pass validation concurrently. Only the
+		// one that consumes the challenge may finish the hosted sign-in.
+		result, err := e.App.NonconcurrentDB().Delete(mfa.TableName(), dbx.HashExp{"id": mfa.Id}).Execute()
+		if err != nil {
+			return "", err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return "", err
+		}
+		if affected != 1 {
+			return "", e.BadRequestError("Invalid or expired MFA session.", nil)
+		}
+		return "", nil
 	}
 
 	deleteMFA()

@@ -1,3 +1,13 @@
+## Unreleased
+
+- Added dashboard extension pages for the Settings sidebar and the top navigation. Dashboard extension scripts reload on each visit.
+- Sign-in, account recovery, and the OAuth2 realtime subscription accept requests with an expired or invalid stored token.
+- Added discoverable WebAuthn passkeys for auth collections, including enrollment, sign-in, and credential management.
+- Auth collections can act as OAuth2 and OpenID Connect providers with discovery, PKCE, and dynamic client registration.
+- Added hosted sign-in, remembered accounts, and JS SDK popup SSO with support for MFA.
+    _Behind a TLS terminating proxy, keep the public `Host` header and forward `X-Forwarded-Proto: https` (or set the Application URL to the public https address). Otherwise the server can't tell the public scheme: the issuer and the hosted page urls use http, and sign-in forms submitted from https pages are rejected. Without an explicit issuer URL, the issuer is the public origin the client uses (set the issuer URL to keep one identity across several hostnames). Popup sign-in is offered only to the Application URL origin, the configured popup origins and (for local development) the loopback server origin, so a frontend served from another public address must be added to the popup origins._
+    _Custom passkey origins require an explicit relying party ID._
+
 ## v0.43.0
 
 - Added new `app.Context()` and `app.WithContext(ctx)` methods to normalize how `context.Context` is passed to the `core.App` related methods ([#8374](https://ganigeorgiev.com/pocketbase/discussions/8374)).

@@ -227,16 +227,22 @@ func rejectUnknownToken() *hook.Handler[*core.RequestEvent] {
 		Id:       DefaultRejectUnknownTokenMiddlewareId,
 		Priority: DefaultRejectUnknownTokenMiddlewarePriority,
 		Func: func(e *core.RequestEvent) error {
-			// there is a token with the request but no associated auth record,
-			// meaning that most likely the token is unknown, invalid or expired
-			// (e.g. the user changed their password)
-			if e.Auth == nil && getAuthTokenFromRequest(e) != "" {
-				return e.UnauthorizedError("", errors.New("unknown authorization token"))
+			if err := checkUnknownToken(e); err != nil {
+				return err
 			}
 
 			return e.Next()
 		},
 	}
+}
+
+// checkUnknownToken rejects an unknown, invalid, or expired request token.
+func checkUnknownToken(e *core.RequestEvent) error {
+	if e.Auth == nil && getAuthTokenFromRequest(e) != "" {
+		return e.UnauthorizedError("", errors.New("unknown authorization token"))
+	}
+
+	return nil
 }
 
 // wwwRedirect performs www->non-www redirect(s) if the request host

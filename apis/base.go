@@ -36,6 +36,11 @@ func NewRouter(app core.App) (*router.Router[*core.RequestEvent], error) {
 	pbRouter.Bind(securityHeaders())
 	pbRouter.Bind(BodyLimit(DefaultMaxBodySize))
 
+	for _, prefix := range []string{"/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"} {
+		pbRouter.GET(prefix+"/api/collections/{collection}/oauth2-server", oauth2ServerDiscovery)
+		pbRouter.GET(prefix, oauth2ServerRootDiscovery)
+	}
+
 	// API routes
 	apiGroup := pbRouter.Group("/api")
 	bindSettingsApi(app, apiGroup)
