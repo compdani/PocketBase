@@ -8,6 +8,8 @@
     <a href="https://pkg.go.dev/ganigeorgiev.com/pocketbase/pocketbase" target="_blank" rel="noopener"><img src="https://godoc.org/ganigeorgiev.com/pocketbase/pocketbase?status.svg" alt="Go package documentation" /></a>
 </p>
 
+> **This is a fork.** It adds dashboard extension pages, passkeys, an OAuth2/OpenID Connect server with hosted sign-in and popup SSO, and sign-in with stale tokens. See [docs/fork-features.md](docs/fork-features.md).
+
 [PocketBase](https://pocketbase.io) is an open source Go backend that includes:
 
 - embedded database (_SQLite_) with **realtime subscriptions**
