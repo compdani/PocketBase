@@ -155,6 +155,16 @@ func oauth2ServerAuthorizeSubmit(e *core.RequestEvent) error {
 		return e.BadRequestError("Silent authorization cannot submit a sign-in form.", nil)
 	}
 
+	// a sign-in attempt is limited by its method's endpoint rules, everything else
+	// (the session actions and starting a provider sign-in) by the route's own rules
+	if form.Action == "continue" || form.Action == "signout" || form.Provider != "" {
+		if err := checkCollectionRateLimit(e, collection, "oauth2ServerAuthorize", "auth"); err != nil {
+			return err
+		}
+	} else if err := checkOAuth2HostedRateLimit(e, collection, form); err != nil {
+		return err
+	}
+
 	switch form.Action {
 	case "continue":
 		if !client.SelfRegistered && !hasOAuth2ServerPrompt(params.Prompt, "login") {
@@ -166,10 +176,6 @@ func oauth2ServerAuthorizeSubmit(e *core.RequestEvent) error {
 	case "signout":
 		clearOAuth2ServerSession(e, collection)
 		return renderOAuth2ServerLoginPage(e, http.StatusOK, collection, client, params, "", "")
-	}
-
-	if err := checkOAuth2HostedMethodRateLimit(e, collection, form); err != nil {
-		return err
 	}
 
 	mfa, err := loadOAuth2HostedMFA(e, collection, params, form.MFAId, form.MFAToken)
@@ -204,21 +210,17 @@ func oauth2ServerAuthorizeSubmit(e *core.RequestEvent) error {
 	return renderOAuth2ServerLoginPage(e, apiErr.Status, collection, client, params, form.Identity, apiErr.Message)
 }
 
-// checkOAuth2HostedMethodRateLimit applies the rate limit rules of the auth method
-// used by the hosted form (eg. "users:authWithPassword"), so that the form can't be
-// used to get around them.
-//
-// Only rules that name the method are applied here (the generic ones are already
-// applied to the route) and they share the counter of the method's own endpoint.
-func checkOAuth2HostedMethodRateLimit(e *core.RequestEvent, collection *core.Collection, form *oauth2ServerAuthorizeForm) error {
+// checkOAuth2HostedRateLimit limits a sign-in attempt from the hosted form exactly
+// like the endpoint of its auth method (eg. auth-with-password) called with the same
+// collection identifier: the same rules in the same order and the same counter,
+// so the form neither gets around the endpoint limits nor adds its own.
+func checkOAuth2HostedRateLimit(e *core.RequestEvent, collection *core.Collection, form *oauth2ServerAuthorizeForm) error {
 	if skipRateLimit(e) {
 		return nil
 	}
 
 	var action, path string
 	switch {
-	case form.Provider != "":
-		action, path = "authWithOAuth2", "auth-with-oauth2"
 	case form.PasskeySession != "":
 		action, path = "authWithPasskey", "auth-with-passkey"
 	case form.Action == "otp":
@@ -227,15 +229,19 @@ func checkOAuth2HostedMethodRateLimit(e *core.RequestEvent, collection *core.Col
 		action, path = "authWithPassword", "auth-with-password"
 	}
 
-	// the same labels (in the same order) as the method endpoint
-	labels := []string{collection.Name + ":" + action, collection.Name + ":auth", "*:" + action, "*:auth"}
+	// the labels of checkCollectionRateLimit for the endpoint
+	endpointPath := "/api/collections/" + e.Request.PathValue("collection") + "/" + path
+	labels := []string{
+		collection.Name + ":" + action, collection.Name + ":auth", "*:" + action, "*:auth",
+		http.MethodPost + " " + endpointPath, endpointPath,
+	}
 
 	rule, ok := e.App.Settings().RateLimits.FindRateLimitRule(labels, defaultRateLimitAudience(e)...)
-	if !ok || !strings.HasSuffix(rule.Label, ":"+action) {
+	if !ok {
 		return nil
 	}
 
-	// the limiter id of the endpoint (see checkCollectionRateLimit)
+	// the limiter id of the endpoint
 	rtId := collection.Id + "POST /api/collections/{collection}/" + path + action + "auth" + rule.Audience
 
 	return checkRateLimit(e, rtId, rule)

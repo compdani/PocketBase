@@ -916,3 +916,208 @@ func TestHostedProviderCallbackOverHTTPSAfterHTTPStart(t *testing.T) {
 		t.Fatalf("Expected the remembered session cookie, got %v", res.Result().Cookies())
 	}
 }
+
+func TestHostedSubmitAppliesEndpointPathRateLimit(t *testing.T) {
+	t.Parallel()
+
+	s := hostedTestServer(t, false)
+	s.app.Settings().RateLimits.Enabled = true
+	s.app.Settings().RateLimits.Rules = []core.RateLimitRule{
+		{Label: "POST /api/collections/users/auth-with-password", MaxRequests: 1, Duration: 60},
+	}
+
+	direct := s.request(http.MethodPost, "/api/collections/users/auth-with-password",
+		`{"identity":"test@example.com","password":"incorrect"}`, "application/json", "")
+	if direct.Code != http.StatusBadRequest {
+		t.Fatalf("Expected the first guess to be checked, got %d", direct.Code)
+	}
+
+	form := hostedTestForm()
+	form.Set("password", "incorrect")
+	if res := s.hosted(http.MethodPost, oauth2TestPath+"/authorize", form.Encode(), nil, nil); res.Code != http.StatusTooManyRequests {
+		t.Fatalf("Expected the endpoint path rule to apply to the hosted form, got %d", res.Code)
+	}
+}
+
+func TestLogoutRedirectOnlyForConfiguredClients(t *testing.T) {
+	t.Parallel()
+
+	s := newOIDCTestServer(t)
+
+	// a self-registered client with an attacker controlled redirect
+	reg := oauth2TestBody(t, s.request(http.MethodPost, oauth2TestPath+"/register",
+		`{"redirect_uris":["https://client.example.com/evil"],"token_endpoint_auth_method":"none"}`, "application/json", ""), http.StatusCreated)
+	clientId, _ := reg["client_id"].(string)
+	if clientId == "" {
+		t.Fatalf("Expected a registered client, got %v", reg)
+	}
+
+	q := url.Values{"client_id": {clientId}, "post_logout_redirect_uri": {"https://client.example.com/evil"}}
+	req := httptest.NewRequest(http.MethodGet, "https://id.example.com"+oauth2TestPath+"/logout?"+q.Encode(), nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec := httptest.NewRecorder()
+	s.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || rec.Header().Get("Location") != "" {
+		t.Fatalf("Expected no redirect for a self-registered client, got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// a configured client still redirects
+	q = url.Values{"client_id": {"web"}, "post_logout_redirect_uri": {oauth2TestRedirect}}
+	req = httptest.NewRequest(http.MethodGet, "https://id.example.com"+oauth2TestPath+"/logout?"+q.Encode(), nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec = httptest.NewRecorder()
+	s.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || !strings.HasPrefix(rec.Header().Get("Location"), oauth2TestRedirect) {
+		t.Fatalf("Expected the configured client redirect, got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+func TestHostedSubmitRateLimitPrefersExactIdPathRule(t *testing.T) {
+	t.Parallel()
+
+	s := hostedTestServer(t, false)
+	collection, err := s.app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.app.Settings().RateLimits.Enabled = true
+	s.app.Settings().RateLimits.Rules = []core.RateLimitRule{
+		{Label: "POST /api/collections/users/", MaxRequests: 100, Duration: 60},
+		{Label: "POST /api/collections/" + collection.Id + "/auth-with-password", MaxRequests: 1, Duration: 60},
+	}
+
+	direct := s.request(http.MethodPost, "/api/collections/"+collection.Id+"/auth-with-password",
+		`{"identity":"test@example.com","password":"incorrect"}`, "application/json", "")
+	if direct.Code != http.StatusBadRequest {
+		t.Fatalf("Expected the first guess to be checked, got %d", direct.Code)
+	}
+
+	form := hostedTestForm()
+	form.Set("password", "incorrect")
+	idPath := "/api/collections/" + collection.Id + "/oauth2-server/authorize"
+	if res := s.hosted(http.MethodPost, idPath, form.Encode(), nil, nil); res.Code != http.StatusTooManyRequests {
+		t.Fatalf("Expected the exact id path rule to apply to the hosted form, got %d", res.Code)
+	}
+}
+
+func TestHostedProviderStartDoesNotUseOAuth2Limit(t *testing.T) {
+	t.Parallel()
+
+	s := hostedTestServer(t, false)
+	collection, err := s.app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection.OAuth2.Enabled = true
+	collection.OAuth2.Providers = []core.OAuth2ProviderConfig{{Name: hostedTestProvider, ClientId: "abc", ClientSecret: "123"}}
+	if err := s.app.Save(collection); err != nil {
+		t.Fatal(err)
+	}
+	s.app.Settings().RateLimits.Enabled = true
+	s.app.Settings().RateLimits.Rules = []core.RateLimitRule{
+		{Label: "users:authWithOAuth2", MaxRequests: 1, Duration: 60},
+	}
+
+	form := hostedTestForm()
+	form.Del("identity")
+	form.Del("password")
+	form.Set("provider", hostedTestProvider)
+	if res := s.hosted(http.MethodPost, oauth2TestPath+"/authorize", form.Encode(), nil, nil); res.Code != http.StatusSeeOther {
+		t.Fatalf("Expected a redirect to the provider, got %d", res.Code)
+	}
+
+	// the single allowance is still available for the code redemption
+	redeem := s.request(http.MethodPost, "/api/collections/users/auth-with-oauth2",
+		`{"provider":"sso","code":"invalid","codeVerifier":"`+oauth2TestVerifier+`","redirectURL":"https://id.example.com/api/oauth2-redirect"}`, "application/json", "")
+	if redeem.Code == http.StatusTooManyRequests {
+		t.Fatal("Expected the provider start not to use the authWithOAuth2 allowance")
+	}
+
+	// the redemption itself is still counted
+	redeem = s.request(http.MethodPost, "/api/collections/users/auth-with-oauth2",
+		`{"provider":"sso","code":"invalid","codeVerifier":"`+oauth2TestVerifier+`","redirectURL":"https://id.example.com/api/oauth2-redirect"}`, "application/json", "")
+	if redeem.Code != http.StatusTooManyRequests {
+		t.Fatalf("Expected the second redemption to be limited, got %d", redeem.Code)
+	}
+}
+
+func TestHostedSubmitSharesEndpointGenericRules(t *testing.T) {
+	t.Parallel()
+
+	for _, label := range []string{"*:auth", "POST /api/collections/users/auth-with-password/", "/api/"} {
+		t.Run(label, func(t *testing.T) {
+			s := hostedTestServer(t, false)
+			s.app.Settings().RateLimits.Enabled = true
+			s.app.Settings().RateLimits.Rules = []core.RateLimitRule{
+				{Label: label, MaxRequests: 1, Duration: 60},
+			}
+
+			direct := s.request(http.MethodPost, "/api/collections/users/auth-with-password",
+				`{"identity":"test@example.com","password":"incorrect"}`, "application/json", "")
+			if direct.Code != http.StatusBadRequest {
+				t.Fatalf("Expected the first guess to be checked, got %d", direct.Code)
+			}
+
+			form := hostedTestForm()
+			form.Set("password", "incorrect")
+			if res := s.hosted(http.MethodPost, oauth2TestPath+"/authorize", form.Encode(), nil, nil); res.Code != http.StatusTooManyRequests {
+				t.Fatalf("Expected the hosted form to share the endpoint counter, got %d", res.Code)
+			}
+		})
+	}
+}
+
+func TestHostedSubmitUsesOnlyTheEndpointRule(t *testing.T) {
+	t.Parallel()
+
+	s := hostedTestServer(t, false)
+	s.app.Settings().RateLimits.Enabled = true
+	s.app.Settings().RateLimits.Rules = []core.RateLimitRule{
+		{Label: "users:authWithPassword", MaxRequests: 10, Duration: 60},
+		{Label: "/api/", MaxRequests: 1, Duration: 60},
+	}
+
+	// like the endpoint, the hosted form is limited only by the authWithPassword rule
+	form := hostedTestForm()
+	form.Set("password", "incorrect")
+	for i := 0; i < 3; i++ {
+		if res := s.hosted(http.MethodPost, oauth2TestPath+"/authorize", form.Encode(), nil, nil); res.Code != http.StatusBadRequest {
+			t.Fatalf("Expected attempt %d to be checked, got %d", i+1, res.Code)
+		}
+	}
+	direct := s.request(http.MethodPost, "/api/collections/users/auth-with-password",
+		`{"identity":"test@example.com","password":"incorrect"}`, "application/json", "")
+	if direct.Code != http.StatusBadRequest {
+		t.Fatalf("Expected the shared counter to have allowances left, got %d", direct.Code)
+	}
+}
+
+func TestHostedProviderStartUsesGenericAuthLimit(t *testing.T) {
+	t.Parallel()
+
+	s := hostedTestServer(t, false)
+	collection, err := s.app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection.OAuth2.Enabled = true
+	collection.OAuth2.Providers = []core.OAuth2ProviderConfig{{Name: hostedTestProvider, ClientId: "abc", ClientSecret: "123"}}
+	if err := s.app.Save(collection); err != nil {
+		t.Fatal(err)
+	}
+	s.app.Settings().RateLimits.Enabled = true
+	s.app.Settings().RateLimits.Rules = []core.RateLimitRule{
+		{Label: "*:auth", MaxRequests: 1, Duration: 60},
+	}
+
+	form := hostedTestForm()
+	form.Del("identity")
+	form.Del("password")
+	form.Set("provider", hostedTestProvider)
+	if res := s.hosted(http.MethodPost, oauth2TestPath+"/authorize", form.Encode(), nil, nil); res.Code != http.StatusSeeOther {
+		t.Fatalf("Expected a redirect to the provider, got %d", res.Code)
+	}
+	if res := s.hosted(http.MethodPost, oauth2TestPath+"/authorize", form.Encode(), nil, nil); res.Code != http.StatusTooManyRequests {
+		t.Fatalf("Expected the *:auth rule to limit provider starts, got %d", res.Code)
+	}
+}

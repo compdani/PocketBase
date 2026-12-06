@@ -41,11 +41,11 @@ func bindRecordAuthOAuth2ServerApi(sub *router.RouterGroup[*core.RequestEvent]) 
 		collectionPathRateLimit("", "oauth2ServerAuthorize"),
 		SkipSuccessActivityLog(),
 	)
+	// rate limited by the handler (see checkOAuth2HostedRateLimit)
 	sub.POST("/oauth2-server/authorize", oauth2ServerAuthorizeSubmit).Bind(
-		collectionPathRateLimit("", "oauth2ServerAuthorize", "auth"),
 		BodyLimit(256<<10),
 		SkipSuccessActivityLog(),
-	)
+	).Unbind(DefaultRateLimitMiddlewareId)
 	sub.GET("/oauth2-server/logout", oauth2ServerLogout).Bind(SkipSuccessActivityLog())
 	sub.POST("/oauth2-server/logout", oauth2ServerLogout).Bind(SkipSuccessActivityLog())
 	sub.POST("/oauth2-server/token", oauth2ServerToken).Bind(
