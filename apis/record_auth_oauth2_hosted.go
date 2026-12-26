@@ -139,13 +139,31 @@ func oauth2ServerAuthorizeSubmit(e *core.RequestEvent) error {
 		return err
 	}
 	if !isOAuth2ServerSameSitePost(e) {
+		if rlErr := checkCollectionRateLimit(e, collection, "oauth2ServerAuthorize", "auth"); rlErr != nil {
+			return rlErr
+		}
 		return e.ForbiddenError("The sign-in form must be submitted from this site.", nil)
 	}
 
 	form := &oauth2ServerAuthorizeForm{}
 	if err := e.BindBody(form); err != nil {
+		if rlErr := checkCollectionRateLimit(e, collection, "oauth2ServerAuthorize", "auth"); rlErr != nil {
+			return rlErr
+		}
 		return e.BadRequestError("Failed to read the sign-in form.", err)
 	}
+
+	// a sign-in attempt is limited by its method's endpoint rules, everything else
+	// (the session actions and starting a provider sign-in) by the route's own rules.
+	// Applied before parameter validation so invalid requests cannot query DCR clients unthrottled.
+	if form.Action == "continue" || form.Action == "signout" || form.Provider != "" {
+		if err := checkCollectionRateLimit(e, collection, "oauth2ServerAuthorize", "auth"); err != nil {
+			return err
+		}
+	} else if err := checkOAuth2HostedRateLimit(e, collection, form); err != nil {
+		return err
+	}
+
 	params := form.oauth2ServerAuthorizeParams
 	client, authErr := params.validate(e, collection)
 	if authErr != nil {
@@ -153,16 +171,6 @@ func oauth2ServerAuthorizeSubmit(e *core.RequestEvent) error {
 	}
 	if hasOAuth2ServerPrompt(params.Prompt, "none") {
 		return e.BadRequestError("Silent authorization cannot submit a sign-in form.", nil)
-	}
-
-	// a sign-in attempt is limited by its method's endpoint rules, everything else
-	// (the session actions and starting a provider sign-in) by the route's own rules
-	if form.Action == "continue" || form.Action == "signout" || form.Provider != "" {
-		if err := checkCollectionRateLimit(e, collection, "oauth2ServerAuthorize", "auth"); err != nil {
-			return err
-		}
-	} else if err := checkOAuth2HostedRateLimit(e, collection, form); err != nil {
-		return err
 	}
 
 	switch form.Action {

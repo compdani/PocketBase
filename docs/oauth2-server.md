@@ -8,7 +8,7 @@ Use `response_type=code` and exchange the code at `/token` with `grant_type=auth
 
 ## Dynamic client registration
 
-Enable **Dynamic client registration** to expose `POST <issuer>/register`. Send JSON with `redirect_uris` and optionally `client_name` and `token_endpoint_auth_method` (`none`, `client_secret_basic`, or `client_secret_post`). The response contains the client ID and, for confidential clients, the secret. Save the secret when it is issued. Dynamic clients require PKCE S256. Configure allowed redirect hosts and the hourly registration limit in the dashboard. The `_oauth2ServerClients` system collection shows registered clients and lets a superuser revoke them.
+Enable **Dynamic client registration** to expose `POST <issuer>/register`. Send JSON with `redirect_uris` and optionally `client_name` and `token_endpoint_auth_method` (`none`, `client_secret_basic`, or `client_secret_post`). The response contains the client ID and, for confidential clients, the secret. Save the secret when it is issued. Dynamic clients require PKCE S256. Configure allowed redirect hosts, whether loopback redirect hosts are allowed alongside an allowlist, and the hourly registration limit in the dashboard. The `_oauth2ServerClients` system collection shows registered clients and lets a superuser revoke them.
 
 ## Hosted sign-in
 

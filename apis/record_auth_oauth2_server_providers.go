@@ -91,8 +91,11 @@ func oauth2ServerBaseURL(e *core.RequestEvent) string {
 	return "http://" + e.Request.Host
 }
 
-// isForwardedHTTPS reports whether a proxy forwarded the request from https.
+// isForwardedHTTPS reports whether a configured trusted proxy forwarded the request from https.
 func isForwardedHTTPS(e *core.RequestEvent) bool {
+	if len(e.App.Settings().TrustedProxy.Headers) == 0 {
+		return false
+	}
 	proto, _, _ := strings.Cut(e.Request.Header.Get("X-Forwarded-Proto"), ",")
 	return strings.EqualFold(strings.TrimSpace(proto), "https")
 }
@@ -318,8 +321,21 @@ func oauth2ServerProviderCallback(e *core.RequestEvent, sessionId string, data O
 		return renderOAuth2ServerLoginPage(e, http.StatusBadRequest, collection, client, pending.Params, "", message)
 	}
 
+	mfa, err := loadOAuth2HostedMFA(e, collection, pending.Params, pending.MFAId, pending.MFAToken)
+	if err != nil {
+		return loginFailed("The verification step has expired. Sign in again.")
+	}
+
+	hosted := &oauth2HostedAuth{collection, client, pending.Params, mfa}
+	fail := func(message string) error {
+		if mfa != nil {
+			return hosted.renderMFA(e, http.StatusBadRequest, mfa.Id, pending.MFAToken, mfa.Method(), message)
+		}
+		return loginFailed(message)
+	}
+
 	if data.Error != "" || data.Code == "" {
-		return loginFailed("The sign-in with " + providerLabel + " was canceled or failed.")
+		return fail("The sign-in with " + providerLabel + " was canceled or failed.")
 	}
 
 	// temporary store the Apple user's name so that it can be assigned to a new record
@@ -342,24 +358,16 @@ func oauth2ServerProviderCallback(e *core.RequestEvent, sessionId string, data O
 	}
 
 	if err := form.validate(); err != nil {
-		return loginFailed("This sign-in option is not available.")
+		return fail("This sign-in option is not available.")
 	}
 
-	mfa, err := loadOAuth2HostedMFA(e, collection, pending.Params, pending.MFAId, pending.MFAToken)
-	if err != nil {
-		return loginFailed("The verification step has expired. Sign in again.")
-	}
 	e.Auth = nil
-	e.Set(oauth2HostedAuthKey, &oauth2HostedAuth{collection, client, pending.Params, mfa})
+	e.Set(oauth2HostedAuthKey, hosted)
 	if err := oauth2Authenticate(e, collection, form); err != nil {
 		if e.Written() {
 			return err
 		}
-		if mfa != nil {
-			hosted, _ := e.Get(oauth2HostedAuthKey).(*oauth2HostedAuth)
-			return hosted.renderMFA(e, http.StatusBadRequest, mfa.Id, pending.MFAToken, mfa.Method(), "The sign-in with "+providerLabel+" failed.")
-		}
-		return loginFailed("The sign-in with " + providerLabel + " failed.")
+		return fail("The sign-in with " + providerLabel + " failed.")
 	}
 	return nil
 }

@@ -18,7 +18,12 @@ export function oauth2ServerAccordion(collection) {
             }
 
             if (!collection.oauth2Server.registration) {
-                collection.oauth2Server.registration = { enabled: false, allowedRedirectHosts: [], rateLimit: 10 };
+                collection.oauth2Server.registration = {
+                    enabled: false,
+                    allowedRedirectHosts: [],
+                    allowLoopback: false,
+                    rateLimit: 10,
+                };
             }
 
             if (!Array.isArray(collection.oauth2Server.clients)) {
@@ -430,7 +435,10 @@ export function oauth2ServerAccordion(collection) {
                         checked: () => !!data.config.registration.enabled,
                         onchange: (e) => {
                             data.config.registration.enabled = e.target.checked;
-                            ensureDefaults();
+                            if (e.target.checked) {
+                                data.config.enabled = true;
+                                ensureDefaults();
+                            }
                         },
                     }),
                     t.label({
@@ -474,6 +482,34 @@ export function oauth2ServerAccordion(collection) {
                         }),
                     ),
                     t.div({ className: "field-help" }, "Leave empty to allow all HTTPS hosts."),
+                );
+            },
+            () => {
+                if (!data.config.registration.enabled) {
+                    return;
+                }
+
+                return t.div(
+                    { className: "col-sm-12" },
+                    t.div(
+                        { className: "field" },
+                        t.input({
+                            type: "checkbox",
+                            id: uniqueId + ".registration.allowLoopback",
+                            name: "oauth2Server.registration.allowLoopback",
+                            className: "switch",
+                            checked: () => !!data.config.registration.allowLoopback,
+                            onchange: (e) => (data.config.registration.allowLoopback = e.target.checked),
+                        }),
+                        t.label({
+                            htmlFor: uniqueId + ".registration.allowLoopback",
+                            textContent: "Allow loopback redirects (localhost, 127.0.0.1, ::1)",
+                        }),
+                    ),
+                    t.div(
+                        { className: "field-help" },
+                        "Also allow localhost and loopback IP redirect URIs when allowed redirect hosts are configured.",
+                    ),
                 );
             },
             () => {

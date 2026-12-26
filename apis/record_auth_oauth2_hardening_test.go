@@ -38,6 +38,7 @@ func TestHostedSubmitBehindTLSProxy(t *testing.T) {
 	s := hostedTestServer(t, false)
 	// the application url doesn't name the public host
 	s.app.Settings().Meta.AppURL = "http://localhost:8090"
+	s.app.Settings().TrustedProxy.Headers = []string{"X-Forwarded-For"}
 
 	login := oauth2TestPath + "/authorize"
 	form := hostedTestForm()
@@ -68,6 +69,7 @@ func TestPopupOriginBehindTLSProxy(t *testing.T) {
 
 	s := hostedTestServer(t, false)
 	s.app.Settings().Meta.AppURL = "http://localhost:8090"
+	s.app.Settings().TrustedProxy.Headers = []string{"X-Forwarded-For"}
 	collection, err := s.app.FindCollectionByNameOrId("users")
 	if err != nil {
 		t.Fatal(err)
@@ -112,6 +114,7 @@ func TestOAuth2ServerBaseURLScheme(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.app.Settings().Meta.AppURL = ""
+	s.app.Settings().TrustedProxy.Headers = []string{"X-Forwarded-For"}
 
 	scenarios := []struct{ target, proto, issuer string }{
 		{"http://id.example.com", "", "http://id.example.com"},
@@ -465,6 +468,7 @@ func TestHostedSubmitOriginChecks(t *testing.T) {
 
 	s := hostedTestServer(t, false)
 	s.app.Settings().Meta.AppURL = "http://localhost:8090"
+	s.app.Settings().TrustedProxy.Headers = []string{"X-Forwarded-For"}
 	login := oauth2TestPath + "/authorize"
 
 	scenarios := []struct {
@@ -513,6 +517,7 @@ func TestHostedSessionCookieSecureBehindProxyOnAnotherHost(t *testing.T) {
 	s := hostedTestServer(t, false)
 	// a plain http application url of another host
 	s.app.Settings().Meta.AppURL = "http://localhost:8090"
+	s.app.Settings().TrustedProxy.Headers = []string{"X-Forwarded-For"}
 
 	// a TLS terminating proxy for another public host, forwarding the scheme
 	req := httptest.NewRequest(http.MethodPost, "http://login.example.com"+oauth2TestPath+"/authorize", strings.NewReader(hostedTestForm().Encode()))
@@ -543,6 +548,7 @@ func TestOAuth2ServerIssuerFollowsPublicURL(t *testing.T) {
 	}
 	// the default application url of another host
 	s.app.Settings().Meta.AppURL = "http://localhost:8090"
+	s.app.Settings().TrustedProxy.Headers = []string{"X-Forwarded-For"}
 
 	req := httptest.NewRequest(http.MethodGet, "http://id.example.com"+oauth2TestPath+"/.well-known/openid-configuration", nil)
 	req.Header.Set("X-Forwarded-Proto", "https")
@@ -559,6 +565,7 @@ func TestPopupLoopbackOriginBehindProxy(t *testing.T) {
 
 	s := hostedTestServer(t, false)
 	s.app.Settings().Meta.AppURL = "http://localhost:8090"
+	s.app.Settings().TrustedProxy.Headers = []string{"X-Forwarded-For"}
 	collection, err := s.app.FindCollectionByNameOrId("users")
 	if err != nil {
 		t.Fatal(err)
@@ -592,6 +599,7 @@ func TestHostedProviderCallbackBehindProxy(t *testing.T) {
 
 	s := hostedTestServer(t, false)
 	s.app.Settings().Meta.AppURL = "http://localhost:8090"
+	s.app.Settings().TrustedProxy.Headers = []string{"X-Forwarded-For"}
 	collection, err := s.app.FindCollectionByNameOrId("users")
 	if err != nil {
 		t.Fatal(err)
@@ -709,6 +717,7 @@ func TestPopupRedirectURLMustMatchPublicOrigin(t *testing.T) {
 
 	s := hostedTestServer(t, false)
 	s.app.Settings().Meta.AppURL = "http://localhost:8090"
+	s.app.Settings().TrustedProxy.Headers = []string{"X-Forwarded-For"}
 	collection, err := s.app.FindCollectionByNameOrId("users")
 	if err != nil {
 		t.Fatal(err)
@@ -768,6 +777,7 @@ func TestOAuth2ServerIssuerWithoutDefaultPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.app.Settings().Meta.AppURL = ""
+	s.app.Settings().TrustedProxy.Headers = []string{"X-Forwarded-For"}
 
 	for _, host := range []string{"id.example.com", "id.example.com:443"} {
 		req := httptest.NewRequest(http.MethodGet, "http://"+host+oauth2TestPath+"/.well-known/openid-configuration", nil)
@@ -786,6 +796,7 @@ func TestHostedProviderCallbackKeepsPublicScheme(t *testing.T) {
 
 	s := hostedTestServer(t, false)
 	s.app.Settings().Meta.AppURL = "http://localhost:8090"
+	s.app.Settings().TrustedProxy.Headers = []string{"X-Forwarded-For"}
 	collection, err := s.app.FindCollectionByNameOrId("users")
 	if err != nil {
 		t.Fatal(err)
@@ -1119,5 +1130,64 @@ func TestHostedProviderStartUsesGenericAuthLimit(t *testing.T) {
 	}
 	if res := s.hosted(http.MethodPost, oauth2TestPath+"/authorize", form.Encode(), nil, nil); res.Code != http.StatusTooManyRequests {
 		t.Fatalf("Expected the *:auth rule to limit provider starts, got %d", res.Code)
+	}
+}
+
+func TestOAuth2ServerForwardedProtoRequiresTrustedProxy(t *testing.T) {
+	t.Parallel()
+
+	s := newOIDCTestServer(t)
+	col, err := s.app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.OAuth2Server.IssuerURL = ""
+	if err := s.app.Save(col); err != nil {
+		t.Fatal(err)
+	}
+	s.app.Settings().Meta.AppURL = "http://localhost:8090"
+	s.app.Settings().TrustedProxy.Headers = nil
+
+	// Without TrustedProxy headers configured, X-Forwarded-Proto must be ignored.
+	req := httptest.NewRequest(http.MethodGet, "http://id.example.com"+oauth2TestPath+"/.well-known/openid-configuration", nil)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	s.handler.ServeHTTP(rec, req)
+	data := oauth2TestBody(t, rec, http.StatusOK)
+	if data["issuer"] != "http://id.example.com"+oauth2TestPath {
+		t.Fatalf("Expected http issuer when TrustedProxy is disabled, got %v", data["issuer"])
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Expected Cache-Control: no-store on dynamic discovery, got %q", rec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestHostedSubmitRateLimitsInvalidRequests(t *testing.T) {
+	t.Parallel()
+
+	s := hostedTestServer(t, false)
+	s.app.Settings().RateLimits.Enabled = true
+	s.app.Settings().RateLimits.Rules = []core.RateLimitRule{
+		{Label: "users:oauth2ServerAuthorize", MaxRequests: 1, Duration: 60},
+		{Label: "users:authWithPassword", MaxRequests: 1, Duration: 60},
+	}
+
+	// Cross-origin POSTs must be rate-limited.
+	form := hostedTestForm()
+	if res := s.hosted(http.MethodPost, oauth2TestPath+"/authorize", form.Encode(), map[string]string{"Origin": "https://evil.example.com"}, nil); res.Code != http.StatusForbidden {
+		t.Fatalf("Expected 403 for first cross-origin post, got %d", res.Code)
+	}
+	if res := s.hosted(http.MethodPost, oauth2TestPath+"/authorize", form.Encode(), map[string]string{"Origin": "https://evil.example.com"}, nil); res.Code != http.StatusTooManyRequests {
+		t.Fatalf("Expected 429 for repeated cross-origin post, got %d", res.Code)
+	}
+
+	// Invalid-client password POSTs must also be rate-limited before client lookup.
+	badClient := hostedTestForm()
+	badClient.Set("client_id", "dcr_nonexistent")
+	if res := s.hosted(http.MethodPost, oauth2TestPath+"/authorize", badClient.Encode(), nil, nil); res.Code != http.StatusBadRequest {
+		t.Fatalf("Expected 400 for first unknown client post, got %d", res.Code)
+	}
+	if res := s.hosted(http.MethodPost, oauth2TestPath+"/authorize", badClient.Encode(), nil, nil); res.Code != http.StatusTooManyRequests {
+		t.Fatalf("Expected 429 for repeated unknown client post, got %d", res.Code)
 	}
 }

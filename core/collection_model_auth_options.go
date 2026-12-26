@@ -245,6 +245,25 @@ func (o *collectionAuthOptions) validate(cv *collectionValidator) error {
 		}
 	}
 
+	if o.OAuth2Server.Enabled && o.OAuth2Server.RootDiscovery {
+		authCollections, err := cv.app.FindAllCollections(CollectionTypeAuth)
+		if err != nil {
+			return err
+		}
+		for _, col := range authCollections {
+			if col.Id != cv.new.Id && col.OAuth2Server.Enabled && col.OAuth2Server.RootDiscovery {
+				return validation.Errors{
+					"oauth2Server": validation.Errors{
+						"rootDiscovery": validation.NewError(
+							"validation_oauth2_server_root_discovery_exists",
+							"Root discovery is already enabled on collection {{.name}}.",
+						).SetParams(map[string]any{"name": col.Name}),
+					},
+				}
+			}
+		}
+	}
+
 	if o.Passkey.Enabled && cv.new.Name == CollectionNameSuperusers {
 		return validation.Errors{
 			"passkey": validation.Errors{

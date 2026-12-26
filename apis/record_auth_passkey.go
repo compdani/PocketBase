@@ -415,8 +415,7 @@ func markPasskeyLoginChallengeUsed(txApp core.App, collection *core.Collection, 
 
 	used, err := txApp.CountRecords(
 		core.CollectionNamePasskeySessions,
-		dbx.HashExp{"collectionRef": collection.Id, "kind": passkeySessionKindLoginUsed},
-		dbx.NewExp("json_extract([[data]], '$.challenge') = {:challenge}", dbx.Params{"challenge": key}),
+		dbx.HashExp{"collectionRef": collection.Id, "challengeHash": key},
 	)
 	if err != nil {
 		return err
@@ -434,6 +433,7 @@ func markPasskeyLoginChallengeUsed(txApp core.App, collection *core.Collection, 
 	session.SetCollectionRef(collection.Id)
 	session.SetRecordRef(recordId)
 	session.SetKind(passkeySessionKindLoginUsed)
+	session.SetChallengeHash(key)
 	session.SetData(raw)
 
 	return txApp.Save(session)

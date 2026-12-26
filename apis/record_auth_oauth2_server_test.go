@@ -1,8 +1,10 @@
 package apis_test
 
 import (
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"math/big"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	validation "ganigeorgiev.com/pocketbase/ozzo-validation/v4"
 	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"ganigeorgiev.com/pocketbase/pocketbase/tests"
@@ -341,5 +344,171 @@ func TestOIDCDynamicRegistration(t *testing.T) {
 	}
 	if res := request(redirect + "}"); res.Code != http.StatusTooManyRequests {
 		t.Fatalf("Expected registration throttling, got %d", res.Code)
+	}
+}
+
+func TestOIDCDynamicRegistrationAllowLoopbackToggle(t *testing.T) {
+	t.Parallel()
+
+	s := newOIDCTestServer(t)
+	request := func(body string) *httptest.ResponseRecorder {
+		return s.request(http.MethodPost, oauth2TestPath+"/register", body, "application/json", "")
+	}
+
+	// Default AllowLoopback=false: loopback is rejected when AllowedRedirectHosts is configured.
+	for _, uri := range []string{"http://localhost:3000/cb", "http://127.0.0.1:8080/cb", "https://localhost/cb"} {
+		res := request(`{"redirect_uris":["` + uri + `"]}`)
+		if res.Code != http.StatusBadRequest {
+			t.Fatalf("Expected %s to be rejected when AllowLoopback is false, got %d: %s", uri, res.Code, res.Body)
+		}
+	}
+
+	// Enable AllowLoopback on the collection.
+	col, err := s.app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.OAuth2Server.Registration.AllowLoopback = true
+	if err := s.app.Save(col); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, uri := range []string{"http://localhost:3000/cb", "http://127.0.0.1:8080/cb", "https://[::1]:8443/cb"} {
+		oauth2TestBody(t, request(`{"redirect_uris":["`+uri+`"]}`), http.StatusCreated)
+	}
+	// Non-allowlisted external hosts and plain HTTP external hosts are still rejected.
+	for _, uri := range []string{"https://other.example.com/cb", "http://client.example.com/cb"} {
+		if res := request(`{"redirect_uris":["` + uri + `"]}`); res.Code != http.StatusBadRequest {
+			t.Fatalf("Expected %s to remain rejected, got %d", uri, res.Code)
+		}
+	}
+}
+
+func TestOIDCRootDiscoveryValidation(t *testing.T) {
+	t.Parallel()
+
+	s := newOIDCTestServer(t)
+	users, err := s.app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	users.OAuth2Server.RootDiscovery = true
+	if err := s.app.Save(users); err != nil {
+		t.Fatal(err)
+	}
+
+	other := core.NewAuthCollection("members")
+	other.OAuth2Server = core.OAuth2ServerConfig{
+		Enabled:       true,
+		CodeDuration:  120,
+		RootDiscovery: true,
+		Popup:         core.OAuth2ServerPopupConfig{Enabled: true},
+	}
+	err = s.app.Save(other)
+	if err == nil {
+		t.Fatal("Expected validation error when enabling rootDiscovery on a second collection")
+	}
+	verrs, ok := err.(validation.Errors)
+	if !ok {
+		t.Fatalf("Expected validation.Errors, got %T: %v", err, err)
+	}
+	oauth2Errs, _ := verrs["oauth2Server"].(validation.Errors)
+	if oauth2Errs == nil || oauth2Errs["rootDiscovery"] == nil {
+		t.Fatalf("Expected field validation error on oauth2Server.rootDiscovery, got %v", verrs)
+	}
+}
+
+func TestOIDCTokenRechecksAuthRuleAndPostUserInfo(t *testing.T) {
+	t.Parallel()
+
+	s := newOIDCTestServer(t)
+	col, err := s.app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.AuthRule = types.Pointer("verified = true")
+	if err := s.app.Save(col); err != nil {
+		t.Fatal(err)
+	}
+
+	s.user.SetVerified(true)
+	if err := s.app.Save(s.user); err != nil {
+		t.Fatal(err)
+	}
+	s.user, err = s.app.FindRecordById(col, s.user.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.token, err = s.user.NewAuthToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Issue a valid code, exchange it, and test POST /userinfo.
+	okCode := s.code("web")
+	tokens := oauth2TestBody(t, s.exchange("web", okCode, url.Values{"client_secret": {oauth2TestSecret}}, ""), http.StatusOK)
+	postInfo := oauth2TestBody(t, s.request(http.MethodPost, oauth2TestPath+"/userinfo", "", "application/x-www-form-urlencoded", "Bearer "+tokens["access_token"].(string)), http.StatusOK)
+	if postInfo["sub"] != s.user.Id {
+		t.Fatalf("Expected POST /userinfo sub %q, got %v", s.user.Id, postInfo["sub"])
+	}
+
+	// Issue another code, then mark the user unverified without rotating tokenKey.
+	blockedCode := s.code("web")
+	s.user.SetVerified(false)
+	if err := s.app.Save(s.user); err != nil {
+		t.Fatal(err)
+	}
+	denied := oauth2TestBody(t, s.exchange("web", blockedCode, url.Values{"client_secret": {oauth2TestSecret}}, ""), http.StatusBadRequest)
+	if denied["error"] != "invalid_grant" {
+		t.Fatalf("Expected invalid_grant when AuthRule fails at token exchange, got %v", denied)
+	}
+}
+
+func TestOIDCJWKSThumbprintAndKeyRotation(t *testing.T) {
+	t.Parallel()
+
+	s := newOIDCTestServer(t)
+
+	jwks1 := oauth2TestBody(t, s.request(http.MethodGet, oauth2TestPath+"/jwks", "", "", ""), http.StatusOK)
+	kid1 := jwks1["keys"].([]any)[0].(map[string]any)["kid"].(string)
+	if kid1 == "" || kid1 == "oauth2-server" {
+		t.Fatalf("Expected dynamic thumbprint kid, got %q", kid1)
+	}
+
+	tokens1 := oauth2TestBody(t, s.exchange("web", s.code("web"), url.Values{"client_secret": {oauth2TestSecret}}, ""), http.StatusOK)
+	parsed1, _, err := jwt.NewParser().ParseUnverified(tokens1["id_token"].(string), jwt.MapClaims{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed1.Header["kid"] != kid1 {
+		t.Fatalf("Expected id_token kid %q, got %v", kid1, parsed1.Header["kid"])
+	}
+
+	// Rotate the signing key and verify kid updates on both JWKS and new ID tokens.
+	newKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col, err := s.app.FindCollectionByNameOrId("users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.OAuth2Server.SigningKey = base64.StdEncoding.EncodeToString(x509.MarshalPKCS1PrivateKey(newKey))
+	if err := s.app.Save(col); err != nil {
+		t.Fatal(err)
+	}
+
+	jwks2 := oauth2TestBody(t, s.request(http.MethodGet, oauth2TestPath+"/jwks", "", "", ""), http.StatusOK)
+	kid2 := jwks2["keys"].([]any)[0].(map[string]any)["kid"].(string)
+	if kid2 == "" || kid2 == kid1 {
+		t.Fatalf("Expected rotated kid different from %q, got %q", kid1, kid2)
+	}
+	tokens2 := oauth2TestBody(t, s.exchange("web", s.code("web"), url.Values{"client_secret": {oauth2TestSecret}}, ""), http.StatusOK)
+	parsed2, _, err := jwt.NewParser().ParseUnverified(tokens2["id_token"].(string), jwt.MapClaims{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed2.Header["kid"] != kid2 {
+		t.Fatalf("Expected rotated id_token kid %q, got %v", kid2, parsed2.Header["kid"])
 	}
 }

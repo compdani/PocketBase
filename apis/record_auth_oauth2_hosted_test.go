@@ -16,6 +16,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/auth"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/security"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/subscriptions"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
 	"golang.org/x/oauth2"
 )
 
@@ -463,4 +464,119 @@ func TestHostedPasskeyAuthorization(t *testing.T) {
 	if code := oauth2TestLocation(t, s.hosted(http.MethodPost, login, form.Encode(), nil, nil), http.StatusSeeOther).Get("code"); code == "" {
 		t.Fatal("No code after password and passkey authentication")
 	}
+}
+
+func TestHostedOAuth2ProviderAuthRuleAndMFACancel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("existing unverified record passes verified=true AuthRule", func(t *testing.T) {
+		s := hostedTestServer(t, false)
+		col, err := s.app.FindCollectionByNameOrId("users")
+		if err != nil {
+			t.Fatal(err)
+		}
+		col.AuthRule = types.Pointer("verified = true")
+		col.OAuth2.Enabled = true
+		col.OAuth2.Providers = []core.OAuth2ProviderConfig{{Name: hostedTestProvider, ClientId: "abc", ClientSecret: "123"}}
+		if err := s.app.Save(col); err != nil {
+			t.Fatal(err)
+		}
+		s.user.SetVerified(false)
+		if err := s.app.Save(s.user); err != nil {
+			t.Fatal(err)
+		}
+
+		login := oauth2TestPath + "/authorize"
+		form := hostedTestForm()
+		form.Del("identity")
+		form.Del("password")
+		form.Set("provider", hostedTestProvider)
+
+		start := s.hosted(http.MethodPost, login, form.Encode(), nil, nil)
+		providerURL, err := url.Parse(start.Header().Get("Location"))
+		if err != nil || start.Code != http.StatusSeeOther {
+			t.Fatalf("Failed to start provider flow: %d %v", start.Code, err)
+		}
+		callback := "/api/oauth2-redirect?" + url.Values{"state": {providerURL.Query().Get("state")}, "code": {"mock-code"}}.Encode()
+		res := s.hosted(http.MethodGet, callback, "", nil, start.Result().Cookies()[0])
+		if params := oauth2TestLocation(t, res, http.StatusSeeOther); params.Get("code") == "" {
+			t.Fatalf("Expected authorization code after OAuth2 verified existing record, got %v", params)
+		}
+
+		reloaded, err := s.app.FindRecordById(col, s.user.Id)
+		if err != nil || !reloaded.Verified() {
+			t.Fatalf("Expected record to be verified after provider sign-in, err=%v", err)
+		}
+	})
+
+	t.Run("failing AuthRule rolls back ExternalAuth link", func(t *testing.T) {
+		s := hostedTestServer(t, false)
+		col, err := s.app.FindCollectionByNameOrId("users")
+		if err != nil {
+			t.Fatal(err)
+		}
+		col.AuthRule = types.Pointer("name = 'allowed-only'")
+		col.OAuth2.Enabled = true
+		col.OAuth2.Providers = []core.OAuth2ProviderConfig{{Name: hostedTestProvider, ClientId: "abc", ClientSecret: "123"}}
+		if err := s.app.Save(col); err != nil {
+			t.Fatal(err)
+		}
+
+		login := oauth2TestPath + "/authorize"
+		form := hostedTestForm()
+		form.Del("identity")
+		form.Del("password")
+		form.Set("provider", hostedTestProvider)
+
+		start := s.hosted(http.MethodPost, login, form.Encode(), nil, nil)
+		providerURL, _ := url.Parse(start.Header().Get("Location"))
+		callback := "/api/oauth2-redirect?" + url.Values{"state": {providerURL.Query().Get("state")}, "code": {"mock-code"}}.Encode()
+		res := s.hosted(http.MethodGet, callback, "", nil, start.Result().Cookies()[0])
+		assertHostedStatus(t, res, http.StatusBadRequest, "failed")
+
+		extAuths, err := s.app.FindAllExternalAuthsByRecord(s.user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ea := range extAuths {
+			if ea.Provider() == hostedTestProvider {
+				t.Fatal("Expected ExternalAuth link to be rolled back when AuthRule fails")
+			}
+		}
+	})
+
+	t.Run("canceling provider during MFA step 2 preserves MFA state", func(t *testing.T) {
+		s := hostedTestServer(t, true)
+		col, err := s.app.FindCollectionByNameOrId("users")
+		if err != nil {
+			t.Fatal(err)
+		}
+		col.OAuth2.Enabled = true
+		col.OAuth2.Providers = []core.OAuth2ProviderConfig{{Name: hostedTestProvider, ClientId: "abc", ClientSecret: "123"}}
+		if err := s.app.Save(col); err != nil {
+			t.Fatal(err)
+		}
+
+		login := oauth2TestPath + "/authorize"
+		form := hostedTestForm()
+		first := s.hosted(http.MethodPost, login, form.Encode(), nil, nil)
+		assertHostedStatus(t, first, http.StatusUnauthorized, "Additional verification")
+		mfaId := hostedTestField(t, first, "mfaId")
+		mfaToken := hostedTestField(t, first, "mfaToken")
+
+		form.Del("identity")
+		form.Del("password")
+		form.Set("provider", hostedTestProvider)
+		form.Set("mfaId", mfaId)
+		form.Set("mfaToken", mfaToken)
+
+		start := s.hosted(http.MethodPost, login, form.Encode(), nil, nil)
+		providerURL, _ := url.Parse(start.Header().Get("Location"))
+		callback := "/api/oauth2-redirect?" + url.Values{"state": {providerURL.Query().Get("state")}, "error": {"access_denied"}}.Encode()
+		res := s.hosted(http.MethodGet, callback, "", nil, start.Result().Cookies()[0])
+		assertHostedStatus(t, res, http.StatusBadRequest, "Additional verification")
+		if got := hostedTestField(t, res, "mfaId"); got != mfaId {
+			t.Fatalf("Expected MFA page to preserve mfaId %q, got %q", mfaId, got)
+		}
+	})
 }

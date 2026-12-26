@@ -69,7 +69,7 @@
                 <input type="hidden" name="otpId">
                 <label>Email <input name="email" type="email" autocomplete="email" required></label>
                 <button type="button" id="request-otp">Send a code</button>
-                <label id="otp-code" hidden>Code <input name="password" inputmode="numeric" autocomplete="one-time-code" required></label>
+                <label id="otp-code" hidden>Code <input name="password" inputmode="numeric" autocomplete="one-time-code" required disabled></label>
                 <button type="submit" id="submit-otp" disabled>Verify code</button>
             </form>
             {{end}}
@@ -162,6 +162,12 @@
     if (otp) {
         otp.hidden = false;
         const send = document.getElementById("request-otp");
+        otp.addEventListener("submit", (event) => {
+            if (!otp.elements.otpId.value) {
+                event.preventDefault();
+                send.click();
+            }
+        });
         send.addEventListener("click", async () => {
             const email = otp.elements.email;
             if (!email.reportValidity()) return;
@@ -169,6 +175,7 @@
             try {
                 const result = await postJSON(otp.dataset.requestUrl, { email: email.value });
                 otp.elements.otpId.value = result.otpId;
+                otp.elements.password.disabled = false;
                 document.getElementById("otp-code").hidden = false;
                 document.getElementById("submit-otp").disabled = false;
                 otp.elements.password.focus();

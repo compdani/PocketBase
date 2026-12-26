@@ -168,14 +168,27 @@ func oauth2Authenticate(e *core.RequestEvent, collection *core.Collection, form 
 			if ctx.mfa != nil && (e.Record == nil || e.Record.Id != ctx.mfa.RecordRef()) {
 				return e.BadRequestError("The sign-in must use the same account.", nil)
 			}
-			if e.Record != nil {
-				if err := checkOAuth2ServerAuthRule(e.RequestEvent, collection, e.Record); err != nil {
-					return err
+
+			// Run oauth2Submit and the AuthRule check in a single transaction so that:
+			// - existing unverified records are upgraded to verified before AuthRule is evaluated, and
+			// - records that still fail AuthRule roll back any record creation or provider linking.
+			origApp := e.App
+			if err := origApp.RunInTransaction(func(txApp core.App) error {
+				e.App = txApp
+				defer func() { e.App = origApp }()
+
+				if err := oauth2Submit(e, externalAuthRel); err != nil {
+					return firstApiError(err, e.BadRequestError("Failed to authenticate.", err))
 				}
+
+				return checkOAuth2ServerAuthRule(e.RequestEvent, collection, e.Record)
+			}); err != nil {
+				return err
 			}
-		}
-		if err := oauth2Submit(e, externalAuthRel); err != nil {
-			return firstApiError(err, e.BadRequestError("Failed to authenticate.", err))
+		} else {
+			if err := oauth2Submit(e, externalAuthRel); err != nil {
+				return firstApiError(err, e.BadRequestError("Failed to authenticate.", err))
+			}
 		}
 
 		// @todo revert back to struct after removing the custom auth.AuthUser marshalization

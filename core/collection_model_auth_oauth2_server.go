@@ -31,6 +31,7 @@ const OAuth2ServerConfidentialClientPrefix = "dcr-confidential_"
 type OAuth2ServerRegistrationConfig struct {
 	Enabled              bool     `form:"enabled" json:"enabled"`
 	AllowedRedirectHosts []string `form:"allowedRedirectHosts" json:"allowedRedirectHosts"`
+	AllowLoopback        bool     `form:"allowLoopback" json:"allowLoopback"`
 	RateLimit            int      `form:"rateLimit" json:"rateLimit"`
 }
 

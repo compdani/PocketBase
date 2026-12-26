@@ -1,10 +1,12 @@
 package apis
 
 import (
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -53,6 +55,9 @@ func bindRecordAuthOAuth2ServerApi(sub *router.RouterGroup[*core.RequestEvent]) 
 		SkipSuccessActivityLog(),
 	).Unbind(DefaultRejectUnknownTokenMiddlewareId)
 	sub.GET("/oauth2-server/userinfo", oauth2ServerUserInfo).Bind(
+		RequireSameCollectionContextAuth(""),
+	)
+	sub.POST("/oauth2-server/userinfo", oauth2ServerUserInfo).Bind(
 		RequireSameCollectionContextAuth(""),
 	)
 	sub.GET("/oauth2-server/.well-known/openid-configuration", oauth2ServerDiscovery)
@@ -384,6 +389,10 @@ func oauth2ServerToken(e *core.RequestEvent) error {
 		return invalidGrant()
 	}
 
+	if err := checkOAuth2ServerAuthRule(e, collection, record); err != nil {
+		return invalidGrant()
+	}
+
 	accessToken, err := record.NewAuthToken()
 	if err != nil {
 		return e.InternalServerError("Failed to create auth token.", err)
@@ -475,7 +484,7 @@ func newOAuth2ServerIdToken(e *core.RequestEvent, collection *core.Collection, c
 	}
 	claims["exp"] = time.Now().Add(oauth2ServerIdTokenDuration).Unix()
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims(claims))
-	token.Header["kid"] = "oauth2-server"
+	token.Header["kid"] = oauth2ServerKeyID(&key.PublicKey)
 	return token.SignedString(key)
 }
 
@@ -522,6 +531,12 @@ func oauth2ServerDiscovery(e *core.RequestEvent) error {
 		return err
 	}
 
+	if collection.OAuth2Server.IssuerBase() == "" {
+		e.Response.Header().Set("Cache-Control", "no-store")
+		e.Response.Header().Add("Vary", "Host")
+		e.Response.Header().Add("Vary", "X-Forwarded-Proto")
+	}
+
 	issuer := oauth2ServerIssuer(e, collection)
 
 	md := map[string]any{
@@ -548,6 +563,19 @@ func oauth2ServerDiscovery(e *core.RequestEvent) error {
 	return e.JSON(http.StatusOK, md)
 }
 
+// oauth2ServerKeyID computes the RFC 7638 SHA-256 JWK thumbprint for an RSA public key.
+func oauth2ServerKeyID(pub *rsa.PublicKey) string {
+	n := base64.RawURLEncoding.EncodeToString(pub.N.Bytes())
+	e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes())
+	canonical, _ := json.Marshal(struct {
+		E   string `json:"e"`
+		Kty string `json:"kty"`
+		N   string `json:"n"`
+	}{E: e, Kty: "RSA", N: n})
+	sum := sha256.Sum256(canonical)
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
 func oauth2ServerJWKS(e *core.RequestEvent) error {
 	col, err := findOAuth2ServerCollection(e)
 	if err != nil {
@@ -555,13 +583,20 @@ func oauth2ServerJWKS(e *core.RequestEvent) error {
 	}
 	raw, err := base64.StdEncoding.DecodeString(col.OAuth2Server.SigningKey)
 	if err != nil {
-		return err
+		return e.InternalServerError("Failed to load the signing key.", err)
 	}
 	key, err := x509.ParsePKCS1PrivateKey(raw)
 	if err != nil {
-		return err
+		return e.InternalServerError("Failed to load the signing key.", err)
 	}
-	return e.JSON(200, map[string]any{"keys": []any{map[string]any{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "oauth2-server", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes())}}})
+	return e.JSON(http.StatusOK, map[string]any{"keys": []any{map[string]any{
+		"kty": "RSA",
+		"use": "sig",
+		"alg": "RS256",
+		"kid": oauth2ServerKeyID(&key.PublicKey),
+		"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+		"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+	}}})
 }
 
 // issueOAuth2ServerCode creates an authorization code for the record that

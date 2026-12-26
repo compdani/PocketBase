@@ -3,6 +3,7 @@ package core
 import (
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	validation "ganigeorgiev.com/pocketbase/ozzo-validation/v4"
@@ -59,7 +60,11 @@ func (c PasskeyConfig) Resolve(appURL, appName string) (PasskeyConfig, error) {
 			c.RPID = u.Hostname()
 		}
 		if len(c.Origins) == 0 {
-			c.Origins = []string{u.Scheme + "://" + u.Host}
+			host := strings.ToLower(u.Host)
+			if port := u.Port(); (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+				host = strings.TrimSuffix(host, ":"+port)
+			}
+			c.Origins = []string{u.Scheme + "://" + host}
 		}
 	}
 	if c.RPName == "" {
@@ -80,8 +85,16 @@ func (c PasskeyConfig) checkOrigin(value any) error {
 
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") ||
-		raw != u.Scheme+"://"+u.Host {
-		return validation.NewError("validation_invalid_origin", "Must be an origin like https://app.example.com.")
+		strings.HasSuffix(u.Host, ":") || raw != u.Scheme+"://"+u.Host {
+		return validation.NewError("validation_invalid_origin", "Must be an origin like https://app.example.com (no path or default port).")
+	}
+
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port ||
+			(u.Scheme == "https" && n == 443) || (u.Scheme == "http" && n == 80) {
+			return validation.NewError("validation_invalid_origin", "Must be an origin like https://app.example.com (no path or default port).")
+		}
 	}
 
 	host := strings.ToLower(u.Hostname())

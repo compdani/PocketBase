@@ -147,11 +147,12 @@ func oauth2ServerRegister(e *core.RequestEvent) error {
 		if u.Scheme != "https" && !(u.Scheme == "http" && loop) {
 			return reject("invalid_redirect_uri", "A redirect URI must use HTTPS unless HTTP is on a loopback host.")
 		}
-		if !loop && len(cfg.AllowedRedirectHosts) > 0 {
+		if len(cfg.AllowedRedirectHosts) > 0 && !(loop && cfg.AllowLoopback) {
 			allowed := false
 			for _, h := range cfg.AllowedRedirectHosts {
 				if strings.EqualFold(h, u.Hostname()) {
 					allowed = true
+					break
 				}
 			}
 			if !allowed {
@@ -195,12 +196,12 @@ func oauth2ServerRegister(e *core.RequestEvent) error {
 }
 
 func oauth2ServerRootDiscovery(e *core.RequestEvent) error {
-	cols, err := e.App.FindAllCollections()
+	cols, err := e.App.FindAllCollections(core.CollectionTypeAuth)
 	if err != nil {
 		return err
 	}
 	for _, col := range cols {
-		if col.IsAuth() && col.OAuth2Server.Enabled && col.OAuth2Server.RootDiscovery {
+		if col.OAuth2Server.Enabled && col.OAuth2Server.RootDiscovery {
 			e.Request.SetPathValue("collection", col.Name)
 			return oauth2ServerDiscovery(e)
 		}

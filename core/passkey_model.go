@@ -159,8 +159,10 @@ func (m *PasskeySession) SetCollectionRef(id string) { m.Set("collectionRef", id
 // RecordRef returns the auth record that started a registration ceremony (empty for login).
 func (m *PasskeySession) RecordRef() string      { return m.GetString("recordRef") }
 func (m *PasskeySession) SetRecordRef(id string) { m.Set("recordRef", id) }
-func (m *PasskeySession) Kind() string           { return m.GetString("kind") }
-func (m *PasskeySession) SetKind(kind string)    { m.Set("kind", kind) }
+func (m *PasskeySession) Kind() string                  { return m.GetString("kind") }
+func (m *PasskeySession) SetKind(kind string)           { m.Set("kind", kind) }
+func (m *PasskeySession) ChallengeHash() string         { return m.GetString("challengeHash") }
+func (m *PasskeySession) SetChallengeHash(hash string)  { m.Set("challengeHash", hash) }
 
 // Data returns the serialized WebAuthn session data (challenge, etc.).
 func (m *PasskeySession) Data() types.JSONRaw {

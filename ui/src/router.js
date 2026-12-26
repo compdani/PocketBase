@@ -66,12 +66,16 @@ app.routes.guestOnly = function (path, handler) {
  * @param {RouteHandler} handler
  */
 app.routes.superuserOnly = function (path, handler) {
+    registerSuperuserRoute(path, handler);
+};
+
+function registerSuperuserRoute(path, handler, title) {
     if (app.store._ready) {
         throw new Error("the router is already initialized");
     }
 
-    routeDefs[path] = renderRoute(handler, true, authenticatedUserID, "#/login");
-};
+    routeDefs[path] = renderRoute(handler, true, authenticatedUserID, "#/login", title);
+}
 
 /**
  * Adds a page under Settings → Extensions before the router starts.
@@ -84,8 +88,7 @@ app.routes.superuserOnly = function (path, handler) {
 app.routes.settingsPage = function (options, render) {
     const { id, label, icon, inExtensions } = options ?? {};
     const href = extensionRoutePath("#/settings/extensions/", id, label, render);
-    app.routes.superuserOnly(href, async (route) => {
-        app.store.title = label;
+    registerSuperuserRoute(href, async (route) => {
         const content = await render(route);
         return t.div(
             { className: "page" },
@@ -104,7 +107,7 @@ app.routes.settingsPage = function (options, render) {
                 t.footer({ className: "page-footer" }, app.components.credits()),
             ),
         );
-    });
+    }, label);
 
     const link = { href, label, icon };
     const groups = app.store.settingsNavGroups;
@@ -125,10 +128,7 @@ app.routes.settingsPage = function (options, render) {
 app.routes.extensionPage = function (options, render) {
     const { id, label, icon } = options ?? {};
     const href = extensionRoutePath("#/extensions/", id, label, render);
-    app.routes.superuserOnly(href, (route) => {
-        app.store.title = label;
-        return render(route);
-    });
+    registerSuperuserRoute(href, (route) => render(route), label);
     app.store.headerExtensionLinks.push({ href, label, icon });
     return href;
 };
@@ -175,7 +175,7 @@ function authenticatedUserID() {
     return app.pb.authStore.isValid ? app.pb.authStore.record?.id : undefined;
 }
 
-function renderRoute(handler, showHeader, access = () => true, redirect) {
+function renderRoute(handler, showHeader, access = () => true, redirect, title) {
     return async (route) => {
         const navigation = ++navigationVersion;
         const hash = window.location.hash;
@@ -185,9 +185,12 @@ function renderRoute(handler, showHeader, access = () => true, redirect) {
             return;
         }
 
-        app.store.showHeader = showHeader;
         const page = await handler(route);
         if (navigation === navigationVersion && hash === window.location.hash && initialAccess === access()) {
+            app.store.showHeader = showHeader;
+            if (title) {
+                app.store.title = title;
+            }
             app.store.page = page;
         }
     };

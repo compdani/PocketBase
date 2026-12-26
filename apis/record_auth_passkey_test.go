@@ -557,6 +557,23 @@ func TestPasskeyConfigValidation(t *testing.T) {
 	if err := app.Save(users); err == nil {
 		t.Fatal("expected an unrelated origin to fail")
 	}
+	users.Passkey = core.PasskeyConfig{Enabled: true, RPID: "example.com", Origins: []string{"https://app.example.com:443"}}
+	if err := app.Save(users); err == nil {
+		t.Fatal("expected explicit default port :443 to fail")
+	}
+	users.Passkey = core.PasskeyConfig{Enabled: true, RPID: "localhost", Origins: []string{"http://localhost:80"}}
+	if err := app.Save(users); err == nil {
+		t.Fatal("expected explicit default port :80 to fail")
+	}
+
+	resolved, err := (core.PasskeyConfig{Enabled: true}).Resolve("https://App.Example.com:443/subpath", "App")
+	if err != nil {
+		t.Fatalf("expected Resolve with default port to succeed, got %v", err)
+	}
+	if len(resolved.Origins) != 1 || resolved.Origins[0] != "https://app.example.com" {
+		t.Fatalf("expected normalized origin without default port, got %v", resolved.Origins)
+	}
+
 	users.Passkey = core.PasskeyConfig{Enabled: true, RPID: "example.com", Origins: []string{"https://app.example.com"}}
 	if err := app.Save(users); err != nil {
 		t.Fatalf("expected valid config, got %v", err)

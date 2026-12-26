@@ -132,7 +132,7 @@ An auth collection can act as an identity provider, so other apps can sign in it
 | `GET /.well-known/openid-configuration` | discovery, also at `/.well-known/openid-configuration<issuer path>` and `/.well-known/oauth-authorization-server<issuer path>` |
 | `GET /authorize` | authorization code flow, with the hosted sign-in page |
 | `POST /token` | exchanges an authorization code (`grant_type=authorization_code`) |
-| `GET /userinfo` | OpenID claims for the access token |
+| `GET/POST /userinfo` | OpenID claims for the access token |
 | `GET /jwks` | RS256 keys for verifying ID tokens |
 | `POST /register` | dynamic client registration (when enabled) |
 | `GET/POST /logout` | clears the remembered account and optionally redirects back to the app |
@@ -146,8 +146,8 @@ Settings (`oauth2Server` in the collection options):
 | `codeDuration` | authorization code lifetime in seconds |
 | `sessionDuration` | how long the hosted page remembers the last account, in seconds (0 turns it off) |
 | `issuerURL` | optional fixed issuer |
-| `rootDiscovery` | also serve `/.well-known/openid-configuration` at the site root (one collection only) |
-| `registration` | dynamic client registration: `enabled`, `allowedRedirectHosts`, `rateLimit` (registrations per hour) |
+| `rootDiscovery` | also serve `/.well-known/openid-configuration` at the site root (one collection only; the metadata `issuer` still points to the collection issuer path) |
+| `registration` | dynamic client registration: `enabled`, `allowedRedirectHosts`, `allowLoopback`, `rateLimit` (registrations per hour) |
 | `popup` | popup SSO: `enabled`, `origins` |
 
 **Using it from an app:**
@@ -174,7 +174,7 @@ More detail: [docs/oauth2-server.md](oauth2-server.md).
 - **MFA:** when the collection requires MFA, the page asks for a second, different method before it returns a code.
 - **Remembered account:** with `sessionDuration` set, the page offers the last signed-in account on the next visit. Users can switch accounts or sign out. `prompt=login` forces a fresh sign-in. `prompt=none` returns a code straight away for a remembered account, or `login_required` instead of showing the page.
 - **Rate limits:** a sign-in attempt on the page is limited exactly like the matching endpoint (`auth-with-password`, `auth-with-otp`, `auth-with-passkey`) and shares its counter, so the page can't be used to get around your limits.
-- **Behind a TLS proxy:** keep the public `Host` header and forward `X-Forwarded-Proto: https`, or set the Application URL to the public https address. Otherwise the issuer and page URLs use http, and forms submitted from https pages are rejected. The form only accepts posts from its own origin.
+- **Behind a TLS proxy:** set the Application URL to the public https address, or configure **User IP proxy headers** (Trusted Proxy) and forward `Host` + `X-Forwarded-Proto: https`. Otherwise the issuer and page URLs use http, and forms submitted from https pages are rejected. The form only accepts posts from its own origin.
 
 ## Popup SSO for your own frontend
 

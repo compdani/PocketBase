@@ -161,6 +161,7 @@ migrate((app) => {
         "origins": []
       },
       "registration": {
+        "allowLoopback": false,
         "allowedRedirectHosts": [],
         "enabled": false,
         "rateLimit": 0
@@ -366,6 +367,7 @@ func init() {
 					"origins": []
 				},
 				"registration": {
+					"allowLoopback": false,
 					"allowedRedirectHosts": [],
 					"enabled": false,
 					"rateLimit": 0
@@ -660,6 +662,7 @@ migrate((app) => {
         "origins": []
       },
       "registration": {
+        "allowLoopback": false,
         "allowedRedirectHosts": [],
         "enabled": false,
         "rateLimit": 0
@@ -868,6 +871,7 @@ func init() {
 					"origins": []
 				},
 				"registration": {
+					"allowLoopback": false,
 					"allowedRedirectHosts": [],
 					"enabled": false,
 					"rateLimit": 0
