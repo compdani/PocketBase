@@ -2,9 +2,9 @@
 
 Enable **OAuth2 server** in the options of an auth collection to let external apps sign in its existing users. Set the application's public URL and register each app's exact callback URL. Public clients use PKCE S256. Confidential clients authenticate with HTTP Basic or a form-encoded client secret, and can also use PKCE.
 
-The issuer is `<Application URL>/api/collections/<collection>/oauth2-server`. Fetch the configuration from `<issuer>/.well-known/openid-configuration`, or use standard discovery with the issuer path appended to `/.well-known/openid-configuration` or `/.well-known/oauth-authorization-server`. Root discovery is optional and can be enabled for one auth collection.
+The issuer is `<Application URL>/api/collections/<collection>/oauth2-server`. Fetch the configuration from `<issuer>/.well-known/openid-configuration`, or use standard discovery with the issuer path appended to `/.well-known/openid-configuration` or `/.well-known/oauth-authorization-server`. When `issuerURL` is not pinned, discovery responses are served with `Cache-Control: no-store` and `Vary: Host, X-Forwarded-Proto`. Root discovery is optional and can be enabled for one auth collection.
 
-Use `response_type=code` and exchange the code at `/token` with `grant_type=authorization_code`, the exact `redirect_uri` and the PKCE verifier when applicable. Request `openid` for an RS256-signed ID token and use `/jwks` to verify it. Request `email` and `profile` for their available claims. The access token is a regular PocketBase auth token with the user's collection permissions. It can also call `/userinfo`.
+Use `response_type=code` and exchange the code at `/token` with `grant_type=authorization_code`, the exact `redirect_uri` and the PKCE verifier when applicable. Request `openid` for an RS256-signed ID token (with an RFC 7638 SHA-256 thumbprint `kid`) and use `/jwks` to verify it. Request `email` and `profile` for their available claims. The collection's `AuthRule` is evaluated on hosted sign-in (rolling back provider record creation/linking on failure) and rechecked at `/token`. The access token is a regular PocketBase auth token with the user's collection permissions. It can also call `GET` or `POST /userinfo`.
 
 ## Dynamic client registration
 
@@ -12,7 +12,7 @@ Enable **Dynamic client registration** to expose `POST <issuer>/register`. Send 
 
 ## Hosted sign-in
 
-Send the browser to the issuer's `/authorize` endpoint with the client ID, exact redirect URI, requested scopes, state, and PKCE challenge when needed. Users can sign in with the collection's enabled password, passkey, email code, or OAuth2 provider. For OAuth2 providers, register the PocketBase server's `/api/oauth2-redirect` endpoint with the provider.
+Send the browser to the issuer's `/authorize` endpoint with the client ID, exact redirect URI, requested scopes, state, and PKCE challenge when needed. Users can sign in with the collection's enabled password, passkey, email code, or OAuth2 provider. For OAuth2 providers, register the PocketBase server's `/api/oauth2-redirect` endpoint with the provider. Behind a TLS-terminating proxy, set **Application URL** to the public HTTPS address, or configure **User IP proxy headers** (Trusted Proxy) so forwarded `X-Forwarded-Proto: https` headers are honored.
 
 When the collection requires MFA, the page prompts for a different enabled method for the same account before returning a code. Set the remembered sign-in duration in the collection options to offer the last signed-in account on later visits. Users can switch accounts, sign out, or visit `<issuer>/logout` to clear the remembered account. Dynamic clients require a fresh sign-in each time and cannot use a remembered account.
 

@@ -1,6 +1,6 @@
 # Fork features
 
-This fork adds the following features to upstream PocketBase. Most of them were ported from PgBase.
+This fork (`v0.1.1`, based on upstream PocketBase `v0.43.3`) adds the following features to upstream PocketBase. Most of them were ported from PgBase.
 
 | Feature | Where to turn it on |
 |---|---|
@@ -81,7 +81,7 @@ Settings (`passkey` in the collection options):
 | `enabled` | turns passkeys on |
 | `rpId` | relying party ID (a domain). Defaults to the Application URL host. Required when you set custom origins. |
 | `rpName` | name shown by the authenticator |
-| `origins` | allowed page origins. Defaults to the Application URL origin. |
+| `origins` | allowed page origins. Defaults to the Application URL origin. Hosts are normalized without default ports; explicit `:80` / `:443` ports are rejected. |
 
 Endpoints (under `/api/collections/{collection}`):
 
@@ -125,7 +125,7 @@ pb.authStore.save(auth.token, auth.record);
 
 An auth collection can act as an identity provider, so other apps can sign in its users ("Sign in with My App"). Enable **OAuth2 server** in the collection options and set the **Application URL** to the server's public URL.
 
-**Issuer:** `<Application URL>/api/collections/<collection>/oauth2-server`. You can pin it with `issuerURL`. Otherwise it is the public origin the client used, so set `issuerURL` to keep one identity across several hostnames.
+**Issuer:** `<Application URL>/api/collections/<collection>/oauth2-server`. You can pin it with `issuerURL`. Otherwise it is the public origin the client used (and discovery responses include `Cache-Control: no-store` and `Vary: Host, X-Forwarded-Proto`), so set `issuerURL` to keep one identity across several hostnames.
 
 | Endpoint (relative to the issuer) | Purpose |
 |---|---|
@@ -157,7 +157,7 @@ Settings (`oauth2Server` in the collection options):
 3. Exchange the returned `code` at `/token` with `grant_type=authorization_code`, the same `redirect_uri`, and the PKCE `code_verifier`. Confidential clients authenticate with HTTP Basic or `client_secret` in the form.
 4. Scopes: `openid` adds an RS256 ID token, and `email` and `profile` add claims.
 
-The access token is a regular PocketBase auth token for the user. It can call your PocketBase API with the user's permissions, as well as `/userinfo`.
+The access token is a regular PocketBase auth token for the user. It can call your PocketBase API with the user's permissions, as well as `GET`/`POST /userinfo`. The collection's `AuthRule` is evaluated on hosted sign-in (rolling back OAuth2 provider record creation or linking if it fails) and rechecked at `/token` exchange. JWKS and ID token `kid` values are derived from RFC 7638 SHA-256 key thumbprints.
 
 **Dynamic client registration:** `POST <issuer>/register` with JSON `{redirect_uris, client_name?, token_endpoint_auth_method?}`, where `token_endpoint_auth_method` is `none`, `client_secret_basic`, or `client_secret_post`. The response returns the client ID and, for confidential clients, the secret, which is only shown once. Dynamic clients must use PKCE, must sign in fresh every time, and can't use logout redirects. Superusers can see and revoke them in the `_oauth2ServerClients` collection.
 
@@ -194,6 +194,7 @@ The SDK gets the code over its realtime connection and redeems it with PKCE, so 
 ## New system collections and migrations
 
 - `_passkeys`: registered passkeys, deleted along with their user or collection.
+- `_passkeySessions`: short-lived WebAuthn registration/login challenge sessions and indexed login replay tracking.
 - `_oauth2ServerClients`: dynamically registered OAuth2 clients.
 - `_oauth2Codes`: single-use authorization codes.
 

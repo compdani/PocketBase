@@ -1,4 +1,17 @@
-## Unreleased
+## v0.1.1
+
+- Backported upstream PocketBase `v0.43.1`–`v0.43.3` (hidden relation expand restrictions, file-handling security fix #8384 and multi-file record create fix, 12-hour `__pbDBOptimize__` with `PRAGMA optimize=0x1fffe`, superuser hidden-field realtime filters, non-nil `Record.GetUnsavedFiles`, logs UI pagination fix, `modernc.org/sqlite` v1.64.0 and `golang.org/x/*` updates).
+- Hardened OAuth2/OIDC server, hosted sign-in, and passkeys:
+    - Added per-collection `oauth2Server.registration.allowLoopback` toggle for dynamic client registration alongside `allowedRedirectHosts`.
+    - Ignored `X-Forwarded-Proto` unless Trusted Proxy headers are configured, and added `Cache-Control: no-store` / `Vary: Host, X-Forwarded-Proto` on dynamic discovery responses.
+    - Rechecked collection `AuthRule` at `/oauth2-server/token` exchange and rolled back hosted OAuth2 provider record creation/linking when `AuthRule` fails.
+    - Derived JWKS and ID token `kid` from RFC 7638 SHA-256 key thumbprints, accepted `POST` on `/oauth2-server/userinfo`, enforced a single collection with `rootDiscovery` enabled, and preserved MFA state when a provider sign-in is canceled.
+    - Rate-limited invalid and cross-origin hosted `/authorize` POST requests before client lookup, and fixed hosted OTP form submission before requesting a code.
+    - Added indexed `challengeHash` replay checks on `_passkeySessions` (`1794000007_passkey_sessions_indexes.go`), normalized passkey origins, and rejected explicit default ports (`:80` / `:443`).
+    - Fixed dashboard router header/title updates on superseded async navigations.
+
+
+## v0.1.0
 
 - Added dashboard extension pages for the Settings sidebar and the top navigation. Dashboard extension scripts reload on each visit.
 - Sign-in, account recovery, and the OAuth2 realtime subscription accept requests with an expired or invalid stored token.
