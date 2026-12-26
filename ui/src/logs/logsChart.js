@@ -179,6 +179,7 @@ function initChart(el, dataPoints, logsSettings) {
     const fillColor = computedStyle.getPropertyValue("--surfaceAlt2Color");
 
     const largestTotal = Math.max(0, ...(dataPoints[1] || []));
+    const axesWidthSize = largestTotal > 100000 ? 70 : (largestTotal >= 10000 ? 65 : 55);
 
     const opts = {
         width: el.clientWidth,
@@ -274,7 +275,7 @@ function initChart(el, dataPoints, logsSettings) {
             },
             {
                 show: true,
-                size: largestTotal >= 100000 ? 70 : 50,
+                size: axesWidthSize,
                 stroke: gridTxtColor,
                 grid: {
                     show: true,

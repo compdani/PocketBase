@@ -37,7 +37,7 @@ To run the tests, you can execute (while in the root project directory):
 
 ## Making changes in the Superuser UI
 
-PocketBase Superuser UI is a single-page application (SPA) built with Svelte and Vite.
+PocketBase Superuser UI is a single-page application (SPA) built with Shablon and Vite.
 
 To start the Superuser UI:
 

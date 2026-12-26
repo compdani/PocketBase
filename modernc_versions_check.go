@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	expectedDriverVersion = "v1.62.0"
+	expectedDriverVersion = "v1.64.0"
 	expectedLibcVersion   = "v1.80.1"
 
 	// ModerncDepsCheckHookId is the id of the hook that performs the modernc.org/* deps checks.

@@ -3,7 +3,6 @@ package core
 import (
 	"errors"
 	"fmt"
-	"log"
 	"regexp"
 	"strings"
 
@@ -13,7 +12,7 @@ import (
 )
 
 // ExpandFetchFunc defines the function that is used to fetch the expanded relation records.
-type ExpandFetchFunc func(relCollection *Collection, relIds []string) ([]*Record, error)
+type ExpandFetchFunc func(relField *RelationField, relIds []string) ([]*Record, error)
 
 // ExpandRecord expands the relations of a single Record model.
 //
@@ -51,14 +50,14 @@ var indirectExpandRegexOld = regexp.MustCompile(`^(\w+)\((\w+)\)$`)
 var indirectExpandRegex = regexp.MustCompile(`^(\w+)_via_(\w+)$`)
 
 // notes:
-// - if fetchFunc is nil, dao.FindRecordsByIds will be used
+// - if fetchFunc is nil, app.FindRecordsByIds will be used
 // - all records are expected to be from the same collection
 // - if maxNestedRels(6) is reached, the function returns nil ignoring the remaining expand path
 func (app *BaseApp) expandRecords(records []*Record, expandPath string, fetchFunc ExpandFetchFunc, recursionLevel int) error {
 	if fetchFunc == nil {
 		// load a default fetchFunc
-		fetchFunc = func(relCollection *Collection, relIds []string) ([]*Record, error) {
-			return app.FindRecordsByIds(relCollection.Id, relIds)
+		fetchFunc = func(relField *RelationField, relIds []string) ([]*Record, error) {
+			return app.FindRecordsByIds(relField.CollectionId, relIds)
 		}
 	}
 
@@ -69,7 +68,6 @@ func (app *BaseApp) expandRecords(records []*Record, expandPath string, fetchFun
 	mainCollection := records[0].Collection()
 
 	var relField *RelationField
-	var relCollection *Collection
 
 	parts := strings.SplitN(expandPath, ".", 2)
 	var matches []string
@@ -78,12 +76,7 @@ func (app *BaseApp) expandRecords(records []*Record, expandPath string, fetchFun
 	if strings.Contains(parts[0], "(") {
 		matches = indirectExpandRegexOld.FindStringSubmatch(parts[0])
 		if len(matches) == 3 {
-			log.Printf(
-				"%s expand format is deprecated and will be removed in the future. Consider replacing it with %s_via_%s.\n",
-				matches[0],
-				matches[1],
-				matches[2],
-			)
+			app.Logger().Warn("Deprecated expand format", "current", matches[0], "recommended", matches[1]+"_via_"+matches[2])
 		}
 	} else {
 		matches = indirectExpandRegex.FindStringSubmatch(parts[0])
@@ -103,7 +96,8 @@ func (app *BaseApp) expandRecords(records []*Record, expandPath string, fetchFun
 		// add the related id(s) as a dynamic relation field value to
 		// allow further expand checks at later stage in a more unified manner
 		prepErr := func() error {
-			q := app.ConcurrentDB().Select("id").
+			q := app.ConcurrentDB().
+				Select("id").
 				From(indirectRel.Name).
 				Limit(1000) // the limit is arbitrary chosen and may change in the future
 
@@ -142,21 +136,16 @@ func (app *BaseApp) expandRecords(records []*Record, expandPath string, fetchFun
 			Name:         parts[0],
 			MaxSelect:    2147483647,
 			CollectionId: indirectRel.Id,
+			Hidden:       indirectRelField.Hidden,
 		}
 		if _, ok := dbutils.FindSingleColumnUniqueIndex(indirectRel.Indexes, indirectRelField.GetName()); ok {
 			relField.MaxSelect = 1
 		}
-		relCollection = indirectRel
 	} else {
 		// direct relation
 		relField, _ = mainCollection.Fields.GetByName(parts[0]).(*RelationField)
 		if relField == nil {
 			return fmt.Errorf("couldn't find relation field %q in collection %q", parts[0], mainCollection.Name)
-		}
-
-		relCollection, _ = getCollectionByModelOrIdentifier(app, relField.CollectionId)
-		if relCollection == nil {
-			return fmt.Errorf("couldn't find related collection %q", relField.CollectionId)
 		}
 	}
 
@@ -178,7 +167,7 @@ func (app *BaseApp) expandRecords(records []*Record, expandPath string, fetchFun
 	existsSet = nil //nolint:ineffassign
 
 	// fetch rels
-	rels, relsErr := fetchFunc(relCollection, relIds)
+	rels, relsErr := fetchFunc(relField, relIds)
 	if relsErr != nil {
 		return relsErr
 	}

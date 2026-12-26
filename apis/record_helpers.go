@@ -101,6 +101,7 @@ func recordAuthResponse(e *core.RequestEvent, authRecord *core.Record, token str
 		requestInfo.Auth = e.Record
 
 		err = triggerRecordEnrichHooks(e.App, &requestInfo, []*core.Record{e.Record}, func() error {
+			// @todo consider calling outside the finalizer?
 			if e.Record.IsSuperuser() {
 				e.Record.Unhide(e.Record.Collection().Fields.FieldNames()...)
 			}
@@ -417,10 +418,19 @@ func expandFetch(app core.App, originalRequestInfo *core.RequestInfo) core.Expan
 	requestInfoPtr := &requestInfoClone
 	requestInfoPtr.Context = core.RequestInfoContextExpand
 
-	return func(relCollection *core.Collection, relIds []string) ([]*core.Record, error) {
-		records, findErr := app.FindRecordsByIds(relCollection.Id, relIds, func(q *dbx.SelectQuery) error {
-			if requestInfoPtr.Auth != nil && requestInfoPtr.Auth.IsSuperuser() {
+	return func(relField *core.RelationField, relIds []string) ([]*core.Record, error) {
+		relCollection, err := app.FindCachedCollectionByNameOrId(relField.CollectionId)
+		if err != nil {
+			return nil, err
+		}
+
+		records, findErr := app.FindRecordsByIds(relCollection, relIds, func(q *dbx.SelectQuery) error {
+			if requestInfoPtr.HasSuperuserAuth() {
 				return nil // superusers can access everything
+			}
+
+			if relField.Hidden {
+				return fmt.Errorf("only superusers can expand hidden field %q", relField.Name)
 			}
 
 			if relCollection.ViewRule == nil {
