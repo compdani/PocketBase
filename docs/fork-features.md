@@ -1,6 +1,6 @@
 # Fork features
 
-This fork (`v0.1.1`, based on upstream PocketBase `v0.43.3`) adds the following features to upstream PocketBase. Most of them were ported from PgBase.
+This fork (`v0.1.2`, based on upstream PocketBase `v0.43.3`) adds the following features to upstream PocketBase. Most of them were ported from PgBase.
 
 | Feature | Where to turn it on |
 |---|---|

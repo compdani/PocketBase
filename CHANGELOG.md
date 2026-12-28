@@ -1,3 +1,17 @@
+## v0.1.2
+
+- Reduced the overhead of requests, record writes, realtime broadcasts and logging:
+    - Collection lookups use a lock-free in-memory index, hooks dispatch without locking, and parsed filters are kept in an LRU cache.
+    - Record updates and file fields run fewer DB queries, single-value back-relation (`_via_`) expands are batched, and lists without joins use a plain `COUNT(*)`.
+    - Realtime broadcasts look up only the clients subscribed to the changed topic.
+    - Logs are written with multi-row inserts, unless there are custom hooks bound to `_logs`.
+    - `/api/batch` sub-requests without files skip the multipart encoding.
+    - The rate limiter is sharded and its IP lists are parsed once.
+- Raised the default SQLite `wal_autocheckpoint` to 4000 pages and kept the write connections open when idle.
+- DB lock retries use a randomized delay and stop when the request is canceled.
+- ⚠️ Realtime clients that stop reading are now disconnected instead of being kept waiting indefinitely. This happens when a client with a full message buffer makes no progress for 10 seconds, or has more than 8192 messages or 32MB queued.
+
+
 ## v0.1.1
 
 - Backported upstream PocketBase `v0.43.1`–`v0.43.3` (hidden relation expand restrictions, file-handling security fix #8384 and multi-file record create fix, 12-hour `__pbDBOptimize__` with `PRAGMA optimize=0x1fffe`, superuser hidden-field realtime filters, non-nil `Record.GetUnsavedFiles`, logs UI pagination fix, `modernc.org/sqlite` v1.64.0 and `golang.org/x/*` updates).
