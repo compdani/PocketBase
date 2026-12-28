@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json/v2"
 	"sync"
+	"sync/atomic"
 )
 
 // @todo remove after https://github.com/golang/go/issues/20135
@@ -10,9 +11,16 @@ const ShrinkThreshold = 200 // the number is arbitrary chosen
 
 // Store defines a concurrent safe in memory key-value data store.
 type Store[K comparable, T any] struct {
-	data    map[K]T
-	mu      sync.RWMutex
-	deleted int64
+	data     map[K]T
+	mu       sync.RWMutex
+	deleted  int64
+	resetSeq atomic.Uint64
+}
+
+// ResetSeq returns a monotonic counter incremented on Reset and Remove calls,
+// allowing lock-free external snapshots to detect store resets or key removals.
+func (s *Store[K, T]) ResetSeq() uint64 {
+	return s.resetSeq.Load()
 }
 
 // New creates a new Store[T] instance with a shallow copy of the provided data (if any).
@@ -36,10 +44,13 @@ func (s *Store[K, T]) Reset(newData map[K]T) {
 			s.data[k] = v
 		}
 	} else {
-		s.data = make(map[K]T)
+		// Lazily allocate the backing map on first write so empty stores
+		// (e.g. on read-only scanned Records) avoid map allocations while remaining thread-safe.
+		s.data = nil
 	}
 
 	s.deleted = 0
+	s.resetSeq.Add(1)
 }
 
 // Length returns the current number of elements in the store.
@@ -62,8 +73,13 @@ func (s *Store[K, T]) Remove(key K) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if _, exists := s.data[key]; !exists {
+		return
+	}
+
 	delete(s.data, key)
 	s.deleted++
+	s.resetSeq.Add(1)
 
 	// reassign to a new map so that the old one can be gc-ed because it doesn't shrink
 	//

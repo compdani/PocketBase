@@ -188,6 +188,11 @@ func (s *Provider) Parse(urlQuery string) error {
 		return err
 	}
 
+	return s.ParseValues(params)
+}
+
+// ParseValues loads search query parameters from already-parsed url.Values.
+func (s *Provider) ParseValues(params url.Values) error {
 	if raw := params.Get(SkipTotalQueryParam); raw != "" {
 		v, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -311,9 +316,16 @@ func (s *Provider) Exec(items any) (*Result, error) {
 		// when there is "Group By" different from the default deduplication one
 		// added by RecordFieldResolver.UpdateQuery
 
+		countSelect := "COUNT(DISTINCT [[" + countCol + "]])"
+		// When counting by the unique non-null _rowid_ on a single FROM table with no joins,
+		// distinct, or group by, COUNT(*) is mathematically identical and allows SQLite fast counts.
+		if s.countCol == "_rowid_" && len(queryInfo.From) == 1 && len(queryInfo.Join) == 0 && !queryInfo.Distinct && len(queryInfo.GroupBy) == 0 {
+			countSelect = "COUNT(*)"
+		}
+
 		// note: countQuery is shallow cloned and slice/map in-place modifications should be avoided
 		err := countQuery.Distinct(false).
-			Select("COUNT(DISTINCT [[" + countCol + "]])").
+			Select(countSelect).
 			GroupBy( /* reset */ ).
 			OrderBy( /* reset */ ).
 			Row(&totalCount)

@@ -107,6 +107,31 @@ func checkCollectionRateLimit(e *core.RequestEvent, collection *core.Collection,
 	return nil
 }
 
+type parsedIPRule struct {
+	prefix   netip.Prefix
+	addr     netip.Addr
+	isPrefix bool
+	valid    bool
+}
+
+var parsedIPRuleCache sync.Map // map[string]parsedIPRule
+
+func parseIPRule(item string) parsedIPRule {
+	if cached, ok := parsedIPRuleCache.Load(item); ok {
+		return cached.(parsedIPRule)
+	}
+
+	var rule parsedIPRule
+	if prefix, err := netip.ParsePrefix(item); err == nil {
+		rule = parsedIPRule{prefix: prefix, isPrefix: true, valid: true}
+	} else if addr, err := netip.ParseAddr(item); err == nil {
+		rule = parsedIPRule{addr: addr, valid: true}
+	}
+
+	parsedIPRuleCache.Store(item, rule)
+	return rule
+}
+
 // isIPInList checks if the specified IP is in a list of other individual IPs or subnets.
 func isIPInList(ipsOrSubnets []string, ip string) bool {
 	if len(ipsOrSubnets) == 0 || ip == "" {
@@ -120,22 +145,16 @@ func isIPInList(ipsOrSubnets []string, ip string) bool {
 	}
 
 	for _, item := range ipsOrSubnets {
-		// subnet?
-		prefix, err := netip.ParsePrefix(item)
-		if err == nil {
-			if prefix.Contains(searchAddr) {
-				return true
-			}
+		rule := parseIPRule(item)
+		if !rule.valid {
 			continue
 		}
-
-		// individual ip?
-		addr, err := netip.ParseAddr(item)
-		if err == nil {
-			if addr == searchAddr {
+		if rule.isPrefix {
+			if rule.prefix.Contains(searchAddr) {
 				return true
 			}
-			continue
+		} else if rule.addr == searchAddr {
+			return true
 		}
 	}
 
@@ -245,78 +264,102 @@ func initRateLimitersStore(app core.App) *store.Store[string, *rateLimiter] {
 	return store.New[string, *rateLimiter](nil)
 }
 
+const rateLimiterShardCount = 16
+
+type rateLimiterShard struct {
+	sync.RWMutex
+	clients      map[string]*rateClient
+	totalDeleted int64
+}
+
 func newRateLimiter(maxAllowed int, intervalInSec int64, minDeleteIntervalInSec int64) *rateLimiter {
-	return &rateLimiter{
+	rt := &rateLimiter{
 		maxAllowed:        maxAllowed,
 		interval:          intervalInSec,
 		minDeleteInterval: minDeleteIntervalInSec,
-		clients:           map[string]*rateClient{},
 	}
+	for i := range rt.shards {
+		rt.shards[i].clients = map[string]*rateClient{}
+	}
+	return rt
 }
 
 type rateLimiter struct {
-	clients map[string]*rateClient
-
+	shards            [rateLimiterShardCount]rateLimiterShard
 	maxAllowed        int
 	interval          int64
 	minDeleteInterval int64
-	totalDeleted      int64
+}
 
-	sync.RWMutex
+func (rt *rateLimiter) shardFor(key string) *rateLimiterShard {
+	// FNV-1a 32-bit hash for fast, zero-allocation sharding across client IPs.
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return &rt.shards[h&(rateLimiterShardCount-1)]
 }
 
 //nolint:unused
 func (rt *rateLimiter) getClient(key string) (*rateClient, bool) {
-	rt.RLock()
-	client, ok := rt.clients[key]
-	rt.RUnlock()
+	shard := rt.shardFor(key)
+	shard.RLock()
+	client, ok := shard.clients[key]
+	shard.RUnlock()
 
 	return client, ok
 }
 
 func (rt *rateLimiter) isAllowed(key string) bool {
+	shard := rt.shardFor(key)
+
 	// lock only reads to minimize locks contention
-	rt.RLock()
-	client, ok := rt.clients[key]
-	rt.RUnlock()
+	shard.RLock()
+	client, ok := shard.clients[key]
+	shard.RUnlock()
 
 	if !ok {
-		rt.Lock()
+		shard.Lock()
 		// check again in case the client was added by another request
-		client, ok = rt.clients[key]
+		client, ok = shard.clients[key]
 		if !ok {
 			client = newRateClient(rt.maxAllowed, rt.interval)
-			rt.clients[key] = client
+			shard.clients[key] = client
 		}
-		rt.Unlock()
+		shard.Unlock()
 	}
 
 	return client.consume()
 }
 
 func (rt *rateLimiter) clean() {
-	rt.Lock()
-	defer rt.Unlock()
-
 	nowUnix := time.Now().Unix()
 
-	for k, client := range rt.clients {
-		if client.hasExpired(nowUnix, rt.minDeleteInterval) {
-			delete(rt.clients, k)
-			rt.totalDeleted++
-		}
-	}
+	for i := range rt.shards {
+		shard := &rt.shards[i]
+		shard.Lock()
 
-	// "shrink" the map if too may items were deleted
-	//
-	// @todo remove after https://github.com/golang/go/issues/20135
-	if rt.totalDeleted >= 300 {
-		shrunk := make(map[string]*rateClient, len(rt.clients))
-		for k, v := range rt.clients {
-			shrunk[k] = v
+		for k, client := range shard.clients {
+			if client.hasExpired(nowUnix, rt.minDeleteInterval) {
+				delete(shard.clients, k)
+				shard.totalDeleted++
+			}
 		}
-		rt.clients = shrunk
-		rt.totalDeleted = 0
+
+		// "shrink" the map if too may items were deleted
+		//
+		// @todo remove after https://github.com/golang/go/issues/20135
+		if shard.totalDeleted >= 300 {
+			shrunk := make(map[string]*rateClient, len(shard.clients))
+			for k, v := range shard.clients {
+				shrunk[k] = v
+			}
+			shard.clients = shrunk
+			shard.totalDeleted = 0
+		}
+
+		shard.Unlock()
 	}
 }
 

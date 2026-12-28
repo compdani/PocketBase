@@ -468,7 +468,14 @@ func (app *BaseApp) registerRecordHooks() {
 //
 // Note that this method is intended to load and Scan data from a database row result.
 func newRecordFromNullStringMap(collection *Collection, data dbx.NullStringMap) (*Record, error) {
-	record := NewRecord(collection)
+	// Skip NewRecord's default PrepareValue(nil) pass; data and customVisibility use
+	// store.New(nil) which is thread-safe and lazily allocates its backing map on first write.
+	record := &Record{
+		collection:       collection,
+		data:             store.New[string, any](nil),
+		customVisibility: store.New[string, bool](nil),
+		originalData:     make(map[string]any, len(collection.Fields)),
+	}
 
 	var fieldName string
 	for _, field := range collection.Fields {
@@ -604,9 +611,12 @@ func (m *Record) BaseFilesPath() string {
 // If record was created using NewRecord() the original will be always
 // a blank record (until PostScan() is invoked).
 func (m *Record) Original() *Record {
-	newRecord := NewRecord(m.collection)
-
-	newRecord.originalData = maps.Clone(m.originalData)
+	newRecord := &Record{
+		collection:       m.collection,
+		data:             store.New[string, any](nil),
+		customVisibility: store.New[string, bool](nil),
+		originalData:     maps.Clone(m.originalData),
+	}
 
 	if newRecord.originalData[FieldNameId] != nil {
 		newRecord.lastSavedPK = cast.ToString(newRecord.originalData[FieldNameId])
@@ -621,6 +631,15 @@ func (m *Record) Original() *Record {
 // (aka. no expand, no unknown fields and with default visibility flags).
 func (m *Record) Fresh() *Record {
 	newRecord := m.Original()
+
+	// Fast path: if no mutations have been recorded on m.data, Original() already
+	// has all collection field values; only sync Id if it was set directly.
+	if m.data == nil || m.data.Length() == 0 {
+		if m.Id != newRecord.Id {
+			newRecord.SetRaw(FieldNameId, m.Id)
+		}
+		return newRecord
+	}
 
 	// note: this will also load the Id field through m.GetRaw
 	var fieldName string
@@ -644,11 +663,15 @@ func (m *Record) Clone() *Record {
 	newRecord.exportCustomData = m.exportCustomData
 	newRecord.ignoreEmailVisibility = m.ignoreEmailVisibility
 	newRecord.ignoreUnchangedFields = m.ignoreUnchangedFields
-	newRecord.customVisibility.Reset(m.customVisibility.GetAll())
+	if m.customVisibility != nil && m.customVisibility.Length() > 0 {
+		newRecord.customVisibility = store.New(m.customVisibility.GetAll())
+	}
 
-	data := m.data.GetAll()
-	for k, v := range data {
-		newRecord.SetRaw(k, v)
+	if m.data != nil && m.data.Length() > 0 {
+		data := m.data.GetAll()
+		for k, v := range data {
+			newRecord.SetRaw(k, v)
+		}
 	}
 
 	if m.expand != nil {
@@ -841,6 +864,10 @@ func (m *Record) SetRaw(key string, value any) {
 		m.Id = cast.ToString(value)
 	}
 
+	if m.data == nil {
+		m.data = store.New[string, any](nil)
+	}
+
 	m.data.Set(key, value)
 }
 
@@ -853,6 +880,43 @@ func (m *Record) SetRaw(key string, value any) {
 //
 // To set any key-value, including custom/unknown fields, use the [Record.Set] method.
 func (m *Record) SetIfFieldExists(key string, value any) Field {
+	if idx := m.collection.getFieldIndex(); idx != nil {
+		// 1. Direct O(1) lookup by exact field name.
+		if field, ok := idx.byName[key]; ok {
+			if ff, ok := field.(SetterFinder); ok {
+				if setter := ff.FindSetter(key); setter != nil {
+					setter(m, value)
+					return field
+				}
+			}
+			value, _ = field.PrepareValue(m, value)
+			m.SetRaw(key, value)
+			return field
+		}
+
+		// 2. O(1) lookup for standard field modifiers ("+name", "name+", "name-", "name:modifier").
+		if baseName := extractModifierBaseName(key); baseName != "" {
+			if field, ok := idx.byName[baseName]; ok {
+				if ff, ok := field.(SetterFinder); ok {
+					if setter := ff.FindSetter(key); setter != nil {
+						setter(m, value)
+						return field
+					}
+				}
+			}
+		}
+
+		// 3. Fallback only for non-builtin custom SetterFinder implementations.
+		for _, ff := range idx.customSetterFields {
+			if setter := ff.FindSetter(key); setter != nil {
+				setter(m, value)
+				return ff.(Field)
+			}
+		}
+
+		return nil
+	}
+
 	for _, field := range m.Collection().Fields {
 		ff, ok := field.(SetterFinder)
 		if ok {
@@ -872,6 +936,23 @@ func (m *Record) SetIfFieldExists(key string, value any) Field {
 	}
 
 	return nil
+}
+
+func extractModifierBaseName(key string) string {
+	n := len(key)
+	if n < 2 {
+		return ""
+	}
+	if key[0] == '+' {
+		return key[1:]
+	}
+	if last := key[n-1]; last == '+' || last == '-' {
+		return key[:n-1]
+	}
+	if colon := strings.IndexByte(key, ':'); colon > 0 {
+		return key[:colon]
+	}
+	return ""
 }
 
 // Set sets the provided key-value data pair into the current Record model.
@@ -896,8 +977,10 @@ func (m *Record) GetRaw(key string) any {
 		return m.Id
 	}
 
-	if v, ok := m.data.GetOk(key); ok {
-		return v
+	if m.data != nil {
+		if v, ok := m.data.GetOk(key); ok {
+			return v
+		}
 	}
 
 	return m.originalData[key]
@@ -909,6 +992,15 @@ func (m *Record) Get(key string) any {
 	case FieldNameExpand: // for backward-compatibility with earlier versions
 		return m.Expand()
 	default:
+		if idx := m.collection.getFieldIndex(); idx != nil {
+			for _, gm := range idx.getterFields {
+				if getter := gm.FindGetter(key); getter != nil {
+					return getter(m)
+				}
+			}
+			return m.GetRaw(key)
+		}
+
 		for _, field := range m.Collection().Fields {
 			gm, ok := field.(GetterFinder)
 			if !ok {
@@ -1072,6 +1164,16 @@ func (m *Record) ExpandedAll(relField string) []*Record {
 // FindFileFieldByFile returns the first file type field for which
 // any of the record's data contains the provided filename.
 func (m *Record) FindFileFieldByFile(filename string) *FileField {
+	if idx := m.collection.getFieldIndex(); idx != nil {
+		for _, f := range idx.fileFields {
+			filenames := m.GetStringSlice(f.GetName())
+			if slices.Contains(filenames, filename) {
+				return f
+			}
+		}
+		return nil
+	}
+
 	for _, field := range m.Collection().Fields {
 		if field.Type() != FieldTypeFile {
 			continue
@@ -1232,6 +1334,9 @@ func areValuesEqual(a any, b any) bool {
 
 // Hide hides the specified fields from the public safe serialization of the record.
 func (record *Record) Hide(fieldNames ...string) *Record {
+	if record.customVisibility == nil {
+		record.customVisibility = store.New[string, bool](nil)
+	}
 	for _, name := range fieldNames {
 		record.customVisibility.Set(name, false)
 	}
@@ -1242,6 +1347,9 @@ func (record *Record) Hide(fieldNames ...string) *Record {
 // Unhide forces to unhide the specified fields from the public safe serialization
 // of the record (even when the collection field itself is marked as hidden).
 func (record *Record) Unhide(fieldNames ...string) *Record {
+	if record.customVisibility == nil {
+		record.customVisibility = store.New[string, bool](nil)
+	}
 	for _, name := range fieldNames {
 		record.customVisibility.Set(name, true)
 	}
@@ -1259,15 +1367,21 @@ func (record *Record) PublicExport() map[string]any {
 	export := make(map[string]any, len(record.collection.Fields)+3)
 
 	var isVisible, hasCustomVisibility bool
-
-	customVisibility := record.customVisibility.GetAll()
+	var customVisibility map[string]bool
+	if record.customVisibility != nil && record.customVisibility.Length() > 0 {
+		customVisibility = record.customVisibility.GetAll()
+	}
 
 	// export schema fields
 	var fieldName string
 	for _, f := range record.collection.Fields {
 		fieldName = f.GetName()
 
-		isVisible, hasCustomVisibility = customVisibility[fieldName]
+		if customVisibility != nil {
+			isVisible, hasCustomVisibility = customVisibility[fieldName]
+		} else {
+			hasCustomVisibility = false
+		}
 		if !hasCustomVisibility {
 			isVisible = !f.GetHidden()
 		}
@@ -1282,7 +1396,11 @@ func (record *Record) PublicExport() map[string]any {
 	// export custom fields
 	if record.exportCustomData {
 		for k, v := range record.CustomData() {
-			isVisible, hasCustomVisibility = customVisibility[k]
+			if customVisibility != nil {
+				isVisible, hasCustomVisibility = customVisibility[k]
+			} else {
+				hasCustomVisibility = false
+			}
 			if !hasCustomVisibility || isVisible {
 				export[k] = v
 			}
@@ -1300,19 +1418,33 @@ func (record *Record) PublicExport() map[string]any {
 	}
 
 	// add helper collection reference fields
-	isVisible, hasCustomVisibility = customVisibility[FieldNameCollectionId]
+	if customVisibility != nil {
+		isVisible, hasCustomVisibility = customVisibility[FieldNameCollectionId]
+	} else {
+		hasCustomVisibility = false
+	}
 	if !hasCustomVisibility || isVisible {
 		export[FieldNameCollectionId] = record.collection.Id
 	}
-	isVisible, hasCustomVisibility = customVisibility[FieldNameCollectionName]
+	if customVisibility != nil {
+		isVisible, hasCustomVisibility = customVisibility[FieldNameCollectionName]
+	} else {
+		hasCustomVisibility = false
+	}
 	if !hasCustomVisibility || isVisible {
 		export[FieldNameCollectionName] = record.collection.Name
 	}
 
 	// add expand (if non-nil)
-	isVisible, hasCustomVisibility = customVisibility[FieldNameExpand]
-	if (!hasCustomVisibility || isVisible) && record.expand != nil {
-		export[FieldNameExpand] = record.expand.GetAll()
+	if record.expand != nil {
+		if customVisibility != nil {
+			isVisible, hasCustomVisibility = customVisibility[FieldNameExpand]
+		} else {
+			hasCustomVisibility = false
+		}
+		if !hasCustomVisibility || isVisible {
+			export[FieldNameExpand] = record.expand.GetAll()
+		}
 	}
 
 	return export
@@ -1401,6 +1533,17 @@ func (m *Record) callFieldInterceptors(
 	actionName string,
 	actionFunc func() error,
 ) error {
+	if idx := m.collection.getFieldIndex(); idx != nil {
+		for _, f := range idx.interceptors {
+			f := f
+			oldfn := actionFunc
+			actionFunc = func() error {
+				return f.Intercept(app, m, actionName, oldfn)
+			}
+		}
+		return actionFunc()
+	}
+
 	// the firing order of the fields doesn't matter
 	for _, field := range m.Collection().Fields {
 		if f, ok := field.(RecordInterceptor); ok {
@@ -1448,18 +1591,27 @@ func onRecordSaveExecute(e *RecordEvent) error {
 
 		// loosely cross-check that the auth record id is unique across all auth collections
 		// to minimize impact of mistakes in API rules when multiple auth collections are used
-		authCollections, err := e.App.FindAllCollections(CollectionTypeAuth)
-		if err != nil {
-			return fmt.Errorf("unable to fetch the auth collections for cross-id unique check: %w", err)
-		}
-		for _, collection := range authCollections {
-			if e.Record.Collection().Id == collection.Id {
-				continue // skip current collection (sqlite will do the check for us)
+		// (only needed on create since primary key changes are disallowed on update)
+		if e.Record.IsNew() {
+			var authCollections []*Collection
+			var err error
+			if ba, ok := e.App.(*BaseApp); ok {
+				authCollections, err = ba.findCachedAuthCollections()
+			} else {
+				authCollections, err = e.App.FindAllCollections(CollectionTypeAuth)
 			}
-			record, _ := e.App.FindRecordById(collection, e.Record.Id)
-			if record != nil {
-				return validation.Errors{
-					FieldNameId: validation.NewError("validation_invalid_auth_id", "Invalid or duplicated auth record id."),
+			if err != nil {
+				return fmt.Errorf("unable to fetch the auth collections for cross-id unique check: %w", err)
+			}
+			for _, collection := range authCollections {
+				if e.Record.Collection().Id == collection.Id {
+					continue // skip current collection (sqlite will do the check for us)
+				}
+				record, _ := e.App.FindRecordById(collection, e.Record.Id)
+				if record != nil {
+					return validation.Errors{
+						FieldNameId: validation.NewError("validation_invalid_auth_id", "Invalid or duplicated auth record id."),
+					}
 				}
 			}
 		}

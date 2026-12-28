@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"ganigeorgiev.com/pocketbase/dbx"
@@ -248,6 +249,10 @@ func realtimeSetSubscriptions(e *core.RequestEvent) error {
 // the auth state of the related realtime connections is also cleared
 // (aka. they remain active but unauthenticated, allowing to reauthenicate with the next subscription).
 func realtimeUpdateClientsAuth(app core.App, authRecord *core.Record) error {
+	if app.SubscriptionsBroker().TotalClients() == 0 {
+		return nil
+	}
+
 	chunks := app.SubscriptionsBroker().ChunkedClients(clientsChunkSize)
 
 	group := new(errgroup.Group)
@@ -276,6 +281,10 @@ func realtimeUpdateClientsAuth(app core.App, authRecord *core.Record) error {
 
 // realtimeUnsetClientsAuthByRecordModelOrProxy unsets the auth state of all clients that have the provided auth model.
 func realtimeUnsetClientsAuthByRecordModelOrProxy(app core.App, authModel core.Model) error {
+	if app.SubscriptionsBroker().TotalClients() == 0 {
+		return nil
+	}
+
 	chunks := app.SubscriptionsBroker().ChunkedClients(clientsChunkSize)
 
 	group := new(errgroup.Group)
@@ -300,6 +309,10 @@ func realtimeUnsetClientsAuthByRecordModelOrProxy(app core.App, authModel core.M
 
 // realtimeUnsetClientsAuthByCollection unsets the auth state of all authenticated clients related to the collection.
 func realtimeUnsetClientsAuthByCollection(app core.App, collection *core.Collection) error {
+	if app.SubscriptionsBroker().TotalClients() == 0 {
+		return nil
+	}
+
 	chunks := app.SubscriptionsBroker().ChunkedClients(clientsChunkSize)
 
 	group := new(errgroup.Group)
@@ -321,6 +334,8 @@ func realtimeUnsetClientsAuthByCollection(app core.App, collection *core.Collect
 }
 
 func bindRealtimeEvents(app core.App) {
+	dryCache := newRealtimeDryCacheIndex()
+
 	// reset the clients auth on collection secret change
 	// (@todo with the future tracking of old collections data consider replacing with *AfterUpdateSuccess to account for transaction rollback)
 	app.OnCollectionUpdate().Bind(&hook.Handler[*core.CollectionEvent]{
@@ -410,10 +425,11 @@ func bindRealtimeEvents(app core.App) {
 	})
 
 	app.OnModelAfterCreateSuccess().Bind(&hook.Handler[*core.ModelEvent]{
+		Id: "__pbRealtimeModelAfterCreate__",
 		Func: func(e *core.ModelEvent) error {
 			record := realtimeResolveRecord(e.App, e.Model, "")
 			if record != nil {
-				err := realtimeBroadcastRecord(e.App, "create", record, false)
+				err := realtimeBroadcastRecord(e.App, "create", record, nil)
 				if err != nil {
 					app.Logger().Debug(
 						"Failed to broadcast record create",
@@ -433,7 +449,7 @@ func bindRealtimeEvents(app core.App) {
 		Func: func(e *core.ModelEvent) error {
 			record := realtimeResolveRecord(e.App, e.Model, "")
 			if record != nil {
-				err := realtimeBroadcastRecord(e.App, "update", record, false)
+				err := realtimeBroadcastRecord(e.App, "update", record, nil)
 				if err != nil {
 					app.Logger().Debug(
 						"Failed to broadcast record update",
@@ -457,7 +473,7 @@ func bindRealtimeEvents(app core.App) {
 				// note: use the outside scoped app instance for the access checks so that the API rules
 				// are performed out of the delete transaction ensuring that they would still work even if
 				// a cascade-deleted record's API rule relies on an already deleted parent record
-				err := realtimeBroadcastRecord(e.App, "delete", record, true, app)
+				err := realtimeBroadcastRecord(e.App, "delete", record, dryCache, app)
 				if err != nil {
 					app.Logger().Debug(
 						"Failed to dry cache record delete",
@@ -481,7 +497,7 @@ func bindRealtimeEvents(app core.App) {
 			// custom model it'll fail to resolve since the record is already deleted
 			collection := realtimeResolveRecordCollection(e.App, e.Model)
 			if collection != nil {
-				err := realtimeBroadcastDryCacheKey(e.App, getDryCacheKey("delete", e.Model))
+				err := realtimeBroadcastDryCacheKey(dryCache, getDryCacheKey("delete", e.Model))
 				if err != nil {
 					app.Logger().Debug(
 						"Failed to broadcast record delete",
@@ -502,7 +518,7 @@ func bindRealtimeEvents(app core.App) {
 		Func: func(e *core.ModelErrorEvent) error {
 			record := realtimeResolveRecord(e.App, e.Model, "")
 			if record != nil {
-				err := realtimeUnsetDryCacheKey(e.App, getDryCacheKey("delete", record))
+				err := realtimeUnsetDryCacheKey(dryCache, getDryCacheKey("delete", record))
 				if err != nil {
 					app.Logger().Debug(
 						"Failed to cleanup after broadcast record delete failure",
@@ -584,26 +600,42 @@ type recordData struct {
 // to be performed against different db app context (e.g. out of a transaction).
 // If set, it is expected that optAccessCheckApp instance is used for read-only operations to avoid deadlocks.
 // If not set, it fallbacks to app.
-func realtimeBroadcastRecord(app core.App, action string, record *core.Record, dryCache bool, optAccessCheckApp ...core.App) error {
+func realtimeBroadcastRecord(app core.App, action string, record *core.Record, dryCache *realtimeDryCacheIndex, optAccessCheckApp ...core.App) error {
 	collection := record.Collection()
 	if collection == nil {
 		return errors.New("[broadcastRecord] Record collection not set")
 	}
 
-	chunks := app.SubscriptionsBroker().ChunkedClients(clientsChunkSize)
+	topicNameRecord := collection.Name + "/" + record.Id
+	topicIdRecord := collection.Id + "/" + record.Id
+	topicNameAll := collection.Name + "/*"
+	topicIdAll := collection.Id + "/*"
+	topicNameLegacy := collection.Name
+	topicIdLegacy := collection.Id
+
+	// O(matching subscribers) topic-indexed lookup instead of scanning all connected clients.
+	chunks := app.SubscriptionsBroker().ChunkedClientsByTopics(
+		clientsChunkSize,
+		topicNameRecord,
+		topicIdRecord,
+		topicNameAll,
+		topicIdAll,
+		topicNameLegacy,
+		topicIdLegacy,
+	)
 	if len(chunks) == 0 {
-		return nil // no subscribers
+		return nil // no matching subscribers
 	}
 
 	subscriptionRuleMap := map[string]*string{
-		(collection.Name + "/" + record.Id + "?"): collection.ViewRule,
-		(collection.Id + "/" + record.Id + "?"):   collection.ViewRule,
-		(collection.Name + "/*?"):                 collection.ListRule,
-		(collection.Id + "/*?"):                   collection.ListRule,
+		(topicNameRecord + "?"): collection.ViewRule,
+		(topicIdRecord + "?"):   collection.ViewRule,
+		(topicNameAll + "?"):    collection.ListRule,
+		(topicIdAll + "?"):      collection.ListRule,
 
 		// @deprecated: the same as the wildcard topic but kept for backward compatibility
-		(collection.Name + "?"): collection.ListRule,
-		(collection.Id + "?"):   collection.ListRule,
+		(topicNameLegacy + "?"): collection.ListRule,
+		(topicIdLegacy + "?"):   collection.ListRule,
 	}
 
 	dryCacheKey := getDryCacheKey(action, record)
@@ -741,7 +773,7 @@ func realtimeBroadcastRecord(app core.App, action string, record *core.Record, d
 							Data: dataBytes,
 						}
 
-						if dryCache {
+						if dryCache != nil {
 							messages, ok := client.Get(dryCacheKey).([]subscriptions.Message)
 							if !ok {
 								messages = []subscriptions.Message{msg}
@@ -749,10 +781,9 @@ func realtimeBroadcastRecord(app core.App, action string, record *core.Record, d
 								messages = append(messages, msg)
 							}
 							client.Set(dryCacheKey, messages)
+							dryCache.track(dryCacheKey, client)
 						} else {
-							routine.FireAndForget(func() {
-								client.Send(msg)
-							})
+							sendRealtimeMessage(client, msg)
 						}
 					}
 				}
@@ -765,63 +796,106 @@ func realtimeBroadcastRecord(app core.App, action string, record *core.Record, d
 	return group.Wait()
 }
 
+func sendRealtimeMessage(client subscriptions.Client, msg subscriptions.Message) {
+	// DefaultClient.Send is strictly non-blocking (buffered channel + bounded FIFO overflow
+	// queue drained by a single goroutine with stall timeout), preserving FIFO ordering
+	// without spawning a goroutine per message.
+	if _, ok := client.(*subscriptions.DefaultClient); ok {
+		client.Send(msg)
+		return
+	}
+
+	// Custom Client implementations may block on Send; isolate them in a goroutine.
+	routine.FireAndForget(func() {
+		client.Send(msg)
+	})
+}
+
+type realtimeDryCacheIndex struct {
+	mu      sync.Mutex
+	clients map[string]map[string]subscriptions.Client
+}
+
+func newRealtimeDryCacheIndex() *realtimeDryCacheIndex {
+	return &realtimeDryCacheIndex{
+		clients: map[string]map[string]subscriptions.Client{},
+	}
+}
+
+func (idx *realtimeDryCacheIndex) track(key string, client subscriptions.Client) {
+	idx.mu.Lock()
+	m := idx.clients[key]
+	if m == nil {
+		m = make(map[string]subscriptions.Client)
+		idx.clients[key] = m
+	}
+	m[client.Id()] = client
+	idx.mu.Unlock()
+}
+
+func (idx *realtimeDryCacheIndex) pop(key string) []subscriptions.Client {
+	idx.mu.Lock()
+	m := idx.clients[key]
+	if len(m) == 0 {
+		idx.mu.Unlock()
+		return nil
+	}
+	delete(idx.clients, key)
+	clients := make([]subscriptions.Client, 0, len(m))
+	for _, c := range m {
+		if !c.IsDiscarded() {
+			clients = append(clients, c)
+		}
+	}
+	idx.mu.Unlock()
+	return clients
+}
+
 // realtimeBroadcastDryCacheKey broadcasts the dry cached key related messages.
-func realtimeBroadcastDryCacheKey(app core.App, key string) error {
-	chunks := app.SubscriptionsBroker().ChunkedClients(clientsChunkSize)
-	if len(chunks) == 0 {
-		return nil // no subscribers
+func realtimeBroadcastDryCacheKey(dryCache *realtimeDryCacheIndex, key string) error {
+	if dryCache == nil {
+		return nil
 	}
 
-	group := new(errgroup.Group)
-
-	for _, chunk := range chunks {
-		group.Go(routine.SafeWrap(func() error {
-			for _, client := range chunk {
-				messages, ok := client.Get(key).([]subscriptions.Message)
-				if !ok {
-					continue
-				}
-
-				client.Unset(key)
-
-				client := client
-
-				routine.FireAndForget(func() {
-					for _, msg := range messages {
-						client.Send(msg)
-					}
-				})
-			}
-
-			return nil
-		}))
+	clients := dryCache.pop(key)
+	if len(clients) == 0 {
+		return nil // no dry-cached subscribers
 	}
 
-	return group.Wait()
+	for _, client := range clients {
+		messages, ok := client.Get(key).([]subscriptions.Message)
+		if !ok {
+			continue
+		}
+
+		client.Unset(key)
+
+		for _, msg := range messages {
+			sendRealtimeMessage(client, msg)
+		}
+	}
+
+	return nil
 }
 
 // realtimeUnsetDryCacheKey removes the dry cached key related messages.
-func realtimeUnsetDryCacheKey(app core.App, key string) error {
-	chunks := app.SubscriptionsBroker().ChunkedClients(clientsChunkSize)
-	if len(chunks) == 0 {
-		return nil // no subscribers
+func realtimeUnsetDryCacheKey(dryCache *realtimeDryCacheIndex, key string) error {
+	if dryCache == nil {
+		return nil
 	}
 
-	group := new(errgroup.Group)
-
-	for _, chunk := range chunks {
-		group.Go(routine.SafeWrap(func() error {
-			for _, client := range chunk {
-				if client.Get(key) != nil {
-					client.Unset(key)
-				}
-			}
-
-			return nil
-		}))
+	clients := dryCache.pop(key)
+	if len(clients) == 0 {
+		return nil // no dry-cached subscribers
 	}
 
-	return group.Wait()
+	for _, client := range clients {
+		if client.Get(key) != nil {
+			client.Unset(key)
+		}
+	}
+
+	return nil
 }
 
 func getDryCacheKey(action string, model core.Model) string {

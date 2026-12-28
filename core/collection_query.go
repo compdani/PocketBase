@@ -48,14 +48,83 @@ func (app *BaseApp) FindAllCollections(collectionTypes ...string) ([]*Collection
 
 // ReloadCachedCollections fetches all collections and caches them into the app store.
 func (app *BaseApp) ReloadCachedCollections() error {
+	if app.caches != nil {
+		// Serialize concurrent reloads and lazy reconciliations so an older DB read
+		// cannot overwrite a newer reload.
+		app.caches.collectionsMu.Lock()
+		defer app.caches.collectionsMu.Unlock()
+	}
+
 	collections, err := app.FindAllCollections()
 	if err != nil {
 		return err
 	}
 
-	app.Store().Set(StoreKeyCachedCollections, collections)
+	// Build immutable field indexes BEFORE publishing collections to any store or snapshot.
+	for _, c := range collections {
+		c.fieldIndex = buildCollectionFieldIndex(c.Fields)
+	}
+
+	if app.caches != nil {
+		// Capture ResetSeq BEFORE Store().Set so any concurrent Reset/Remove forces re-reconciliation.
+		seq := app.store.ResetSeq()
+		app.Store().Set(StoreKeyCachedCollections, collections)
+		snap := buildCollectionCacheSnapshot(collections, seq)
+		app.caches.collections.Store(snap)
+	} else {
+		app.Store().Set(StoreKeyCachedCollections, collections)
+	}
 
 	return nil
+}
+
+func (app *BaseApp) getCollectionCacheSnapshot() *collectionCacheSnapshot {
+	if app.caches == nil {
+		return nil
+	}
+
+	resetSeq := app.store.ResetSeq()
+	snap := app.caches.collections.Load()
+	if snap != nil && snap.storeResetSeq == resetSeq {
+		return snap
+	}
+
+	// Serialize lazy reconciliation with ReloadCachedCollections so an older read
+	// can never overwrite a newer reload, and never mutate already-published collections.
+	app.caches.collectionsMu.Lock()
+	defer app.caches.collectionsMu.Unlock()
+
+	resetSeq = app.store.ResetSeq()
+	snap = app.caches.collections.Load()
+	if snap != nil && snap.storeResetSeq == resetSeq {
+		return snap
+	}
+
+	// Capture seq BEFORE reading from Store so a concurrent Reset/Remove cannot be missed.
+	collections, _ := app.Store().Get(StoreKeyCachedCollections).([]*Collection)
+	if collections == nil {
+		app.caches.collections.Store(nil)
+		return nil
+	}
+
+	if snap != nil && sameCollectionSlice(snap.all, collections) {
+		updated := *snap
+		updated.storeResetSeq = resetSeq
+		app.caches.collections.Store(&updated)
+		return &updated
+	}
+
+	snap = buildCollectionCacheSnapshot(collections, resetSeq)
+	app.caches.collections.Store(snap)
+	return snap
+}
+
+func (app *BaseApp) findCachedAuthCollections() ([]*Collection, error) {
+	if snap := app.getCollectionCacheSnapshot(); snap != nil {
+		return snap.authCollections, nil
+	}
+
+	return app.FindAllCollections(CollectionTypeAuth)
 }
 
 // FindCollectionByNameOrId finds a single collection by its name (case insensitive) or id.
@@ -97,16 +166,18 @@ func (app *BaseApp) FindCollectionByNameOrId(nameOrId string) (*Collection, erro
 //   - The cache is automatically updated on collections db change (create/update/delete).
 //     To manually reload the cache you can call [BaseApp.ReloadCachedCollections].
 func (app *BaseApp) FindCachedCollectionByNameOrId(nameOrId string) (*Collection, error) {
-	collections, _ := app.Store().Get(StoreKeyCachedCollections).([]*Collection)
-	if collections == nil {
+	snap := app.getCollectionCacheSnapshot()
+	if snap == nil {
 		// cache is not initialized yet (eg. run in a system migration)
 		return app.FindCollectionByNameOrId(nameOrId)
 	}
 
-	for _, c := range collections {
-		if strings.EqualFold(c.Name, nameOrId) || c.Id == nameOrId {
-			return c, nil
-		}
+	if c, ok := snap.byId[nameOrId]; ok {
+		return c, nil
+	}
+
+	if c, ok := snap.byLowerName[asciiToLower(nameOrId)]; ok {
+		return c, nil
 	}
 
 	return nil, sql.ErrNoRows
@@ -163,25 +234,25 @@ func (app *BaseApp) FindCollectionReferences(collection *Collection, excludeIds 
 //   - The cache is automatically updated on collections db change (create/update/delete).
 //     To manually reload the cache you can call [BaseApp.ReloadCachedCollections].
 func (app *BaseApp) FindCachedCollectionReferences(collection *Collection, excludeIds ...string) (map[*Collection][]Field, error) {
-	collections, _ := app.Store().Get(StoreKeyCachedCollections).([]*Collection)
-	if collections == nil {
+	snap := app.getCollectionCacheSnapshot()
+	if snap == nil {
 		// cache is not initialized yet (eg. run in a system migration)
 		return app.FindCollectionReferences(collection, excludeIds...)
 	}
 
-	result := map[*Collection][]Field{}
+	cachedRefs := snap.referencesById[collection.Id]
+	if len(cachedRefs) == 0 {
+		return map[*Collection][]Field{}, nil
+	}
 
-	for _, c := range collections {
-		if slices.Contains(excludeIds, c.Id) {
+	result := make(map[*Collection][]Field, len(cachedRefs))
+	for c, fields := range cachedRefs {
+		if len(excludeIds) > 0 && slices.Contains(excludeIds, c.Id) {
 			continue
 		}
-
-		for _, rawField := range c.Fields {
-			f, ok := rawField.(*RelationField)
-			if ok && f.CollectionId == collection.Id {
-				result[c] = append(result[c], f)
-			}
-		}
+		fieldsCopy := make([]Field, len(fields))
+		copy(fieldsCopy, fields)
+		result[c] = fieldsCopy
 	}
 
 	return result, nil

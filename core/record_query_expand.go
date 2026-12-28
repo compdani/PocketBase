@@ -96,6 +96,61 @@ func (app *BaseApp) expandRecords(records []*Record, expandPath string, fetchFun
 		// add the related id(s) as a dynamic relation field value to
 		// allow further expand checks at later stage in a more unified manner
 		prepErr := func() error {
+			// Batch fast-path for single-value back-relations when expanding multiple records:
+			// chunk parent IDs (staying well within SQLite's bound-variable limit) and cap
+			// to 1000 children per parent in SQL via ROW_NUMBER() to prevent unbounded scans.
+			if !indirectRelField.IsMultiple() && len(records) > 1 {
+				type backRelRow struct {
+					Id     string `db:"id"`
+					Parent string `db:"parent"`
+				}
+
+				const parentChunkSize = 200
+				grouped := make(map[string][]string, len(records))
+
+				quotedTable := app.ConcurrentDB().QuoteSimpleTableName(indirectRel.Name)
+				quotedCol := app.ConcurrentDB().QuoteSimpleColumnName(indirectRelField.Name)
+
+				for start := 0; start < len(records); start += parentChunkSize {
+					end := min(start+parentChunkSize, len(records))
+					chunk := records[start:end]
+
+					params := make(dbx.Params, len(chunk))
+					placeholders := make([]string, len(chunk))
+					for i, r := range chunk {
+						pName := fmt.Sprintf("p%d", i)
+						params[pName] = r.Id
+						placeholders[i] = "{:" + pName + "}"
+					}
+
+					sqlStr := fmt.Sprintf(
+						"SELECT [[id]], [[parent]] FROM (SELECT [[id]], %s AS [[parent]], ROW_NUMBER() OVER (PARTITION BY %s) AS [[__pb_rn__]] FROM %s WHERE %s IN (%s)) WHERE [[__pb_rn__]] <= 1000",
+						quotedCol,
+						quotedCol,
+						quotedTable,
+						quotedCol,
+						strings.Join(placeholders, ","),
+					)
+
+					var rows []backRelRow
+					if err := app.ConcurrentDB().NewQuery(sqlStr).Bind(params).All(&rows); err != nil {
+						return err
+					}
+
+					for _, row := range rows {
+						grouped[row.Parent] = append(grouped[row.Parent], row.Id)
+					}
+				}
+
+				for _, record := range records {
+					if relIds := grouped[record.Id]; len(relIds) > 0 {
+						record.Set(parts[0], relIds)
+					}
+				}
+
+				return nil
+			}
+
 			q := app.ConcurrentDB().
 				Select("id").
 				From(indirectRel.Name).

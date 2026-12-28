@@ -1,16 +1,17 @@
 package search
 
 import (
+	"container/list"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"ganigeorgiev.com/fexpr"
 	"ganigeorgiev.com/pocketbase/dbx"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/security"
-	"ganigeorgiev.com/pocketbase/pocketbase/tools/store"
 	"github.com/spf13/cast"
 )
 
@@ -26,9 +27,62 @@ import (
 //	expr, err := filter.BuildExpr(resolver, dbx.Params{"min": 100, "max": 200})
 type FilterData string
 
-// parsedFilterData holds a cache with previously parsed filter data expressions
-// (initialized with some preallocated empty data map)
-var parsedFilterData = store.New(make(map[string][]fexpr.ExprGroup, 50))
+const parsedFilterCacheCapacity = 2048
+
+type parsedFilterCacheEntry struct {
+	key  string
+	data []fexpr.ExprGroup
+}
+
+type parsedFilterLRU struct {
+	mu    sync.Mutex
+	cap   int
+	items map[string]*list.Element
+	order *list.List
+}
+
+func newParsedFilterLRU(capacity int) *parsedFilterLRU {
+	return &parsedFilterLRU{
+		cap:   capacity,
+		items: make(map[string]*list.Element, 64),
+		order: list.New(),
+	}
+}
+
+func (c *parsedFilterLRU) get(key string) ([]fexpr.ExprGroup, bool) {
+	c.mu.Lock()
+	el, ok := c.items[key]
+	if ok {
+		c.order.MoveToFront(el)
+		data := el.Value.(*parsedFilterCacheEntry).data
+		c.mu.Unlock()
+		return data, true
+	}
+	c.mu.Unlock()
+	return nil, false
+}
+
+func (c *parsedFilterLRU) set(key string, data []fexpr.ExprGroup) {
+	c.mu.Lock()
+	if el, ok := c.items[key]; ok {
+		el.Value.(*parsedFilterCacheEntry).data = data
+		c.order.MoveToFront(el)
+		c.mu.Unlock()
+		return
+	}
+	if c.order.Len() >= c.cap {
+		if back := c.order.Back(); back != nil {
+			c.order.Remove(back)
+			delete(c.items, back.Value.(*parsedFilterCacheEntry).key)
+		}
+	}
+	el := c.order.PushFront(&parsedFilterCacheEntry{key: key, data: data})
+	c.items[key] = el
+	c.mu.Unlock()
+}
+
+// parsedFilterData holds an LRU cache with previously parsed filter data expressions.
+var parsedFilterData = newParsedFilterLRU(parsedFilterCacheCapacity)
 
 // BuildExpr parses the current filter data and returns a new db WHERE expression.
 //
@@ -44,6 +98,8 @@ func (f FilterData) BuildExpr(
 	return f.BuildExprWithLimit(fieldResolver, DefaultFilterExprLimit, placeholderReplacements...)
 }
 
+const filterParamSentinelPrefix = "__pb_fp_"
+
 // BuildExpr parses the current filter data and returns a new db WHERE expression.
 //
 // The filter string can also contain dbx placeholder parameters (eg. "title = {:name}"),
@@ -55,46 +111,57 @@ func (f FilterData) BuildExprWithLimit(
 ) (dbx.Expression, error) {
 	raw := string(f)
 
+	var boundParams map[string]fexpr.Token
+
 	// replace the placeholder params in the raw string filter
 	if len(placeholderReplacements) > 0 {
-		replacements := make([]string, 0, len(placeholderReplacements[0])*2)
+		var useTemplate bool
+		var template string
+		var err error
+		template, boundParams, useTemplate, err = buildFilterParamTemplate(raw, placeholderReplacements)
+		if err != nil {
+			return nil, err
+		}
+		if useTemplate {
+			raw = template
+		} else {
+			replacements := make([]string, 0, len(placeholderReplacements[0])*2)
 
-		for _, p := range placeholderReplacements {
-			for key, value := range p {
-				var replacement string
+			for _, p := range placeholderReplacements {
+				for key, value := range p {
+					var replacement string
 
-				switch v := value.(type) {
-				case nil:
-					replacement = "null"
-				case bool, float64, float32, int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8:
-					replacement = cast.ToString(v)
-				default:
-					casted, err := cast.ToStringE(v)
+					switch v := value.(type) {
+					case nil:
+						replacement = "null"
+					case bool, float64, float32, int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8:
+						replacement = cast.ToString(v)
+					default:
+						casted, err := cast.ToStringE(v)
 
-					// try to json serialize as fallback
-					if err != nil {
-						fallback, err := json.Marshal(v, json.Deterministic(true))
+						// try to json serialize as fallback
 						if err != nil {
-							return nil, fmt.Errorf("failed to serialize param %q: %w", key, err)
+							fallback, err := json.Marshal(v, json.Deterministic(true))
+							if err != nil {
+								return nil, fmt.Errorf("failed to serialize param %q: %w", key, err)
+							}
+							casted = string(fallback)
 						}
-						casted = string(fallback)
+
+						replacement = strconv.Quote(casted)
 					}
 
-					replacement = strconv.Quote(casted)
+					replacements = append(replacements, "{:"+key+"}", replacement)
 				}
-
-				replacements = append(replacements, "{:"+key+"}", replacement)
 			}
-		}
 
-		replacer := strings.NewReplacer(replacements...)
-		raw = replacer.Replace(raw)
+			replacer := strings.NewReplacer(replacements...)
+			raw = replacer.Replace(raw)
+		}
 	}
 
-	cacheKey := raw + "/" + strconv.Itoa(maxExpressions)
-
-	if data, ok := parsedFilterData.GetOk(cacheKey); ok {
-		return buildParsedFilterExpr(data, fieldResolver, &maxExpressions)
+	if data, ok := parsedFilterData.get(raw); ok {
+		return buildParsedFilterExpr(data, fieldResolver, &maxExpressions, boundParams)
 	}
 
 	data, err := fexpr.Parse(raw)
@@ -109,14 +176,160 @@ func (f FilterData) BuildExprWithLimit(
 		return nil, err
 	}
 
-	// store in cache
-	// (the limit size is arbitrary and it is there to prevent the cache growing too big)
-	parsedFilterData.SetIfLessThanLimit(cacheKey, data, 500)
+	// store in LRU cache
+	parsedFilterData.set(raw, data)
 
-	return buildParsedFilterExpr(data, fieldResolver, &maxExpressions)
+	return buildParsedFilterExpr(data, fieldResolver, &maxExpressions, boundParams)
 }
 
-func buildParsedFilterExpr(data []fexpr.ExprGroup, fieldResolver FieldResolver, maxExpressions *int) (dbx.Expression, error) {
+func toBoundFilterToken(key string, value any) (fexpr.Token, error) {
+	switch v := value.(type) {
+	case nil:
+		return fexpr.Token{Type: fexpr.TokenIdentifier, Literal: "null"}, nil
+	case bool:
+		if v {
+			return fexpr.Token{Type: fexpr.TokenIdentifier, Literal: "true"}, nil
+		}
+		return fexpr.Token{Type: fexpr.TokenIdentifier, Literal: "false"}, nil
+	case float64, float32, int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8:
+		return fexpr.Token{Type: fexpr.TokenNumber, Literal: cast.ToString(v)}, nil
+	default:
+		casted, err := cast.ToStringE(v)
+		if err != nil {
+			fallback, err := json.Marshal(v, json.Deterministic(true))
+			if err != nil {
+				return fexpr.Token{}, fmt.Errorf("failed to serialize param %q: %w", key, err)
+			}
+			casted = string(fallback)
+		}
+		return fexpr.Token{Type: fexpr.TokenText, Literal: casted}, nil
+	}
+}
+
+func isFilterIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '.' || b == ':' || b == '@' || b == '-' || b == '{' || b == '}'
+}
+
+// buildFilterParamTemplate rewrites standalone unquoted {:key} placeholders into deterministic
+// sentinel identifiers so the parsed AST can be cached independently of param values.
+// Falls back to legacy string replacement when comments, quoted placeholders, or
+// placeholders touching identifier characters are present.
+func buildFilterParamTemplate(raw string, placeholderReplacements []dbx.Params) (string, map[string]fexpr.Token, bool, error) {
+	if strings.Contains(raw, filterParamSentinelPrefix) || strings.Contains(raw, "//") {
+		return "", nil, false, nil
+	}
+
+	// Collect all params (first occurrence wins to match strings.NewReplacer semantics)
+	// and validate serialization eagerly to match original error behavior.
+	flat := make(map[string]fexpr.Token, len(placeholderReplacements[0]))
+	for _, p := range placeholderReplacements {
+		for key, value := range p {
+			tok, err := toBoundFilterToken(key, value)
+			if err != nil {
+				return "", nil, false, err
+			}
+			if _, exists := flat[key]; !exists {
+				flat[key] = tok
+			}
+		}
+	}
+
+	if len(flat) == 0 || !strings.Contains(raw, "{:") {
+		return raw, nil, true, nil
+	}
+
+	var b strings.Builder
+	b.Grow(len(raw))
+
+	bound := make(map[string]fexpr.Token, len(flat))
+	keyToSentinel := make(map[string]string, len(flat))
+	nextIdx := 0
+
+	var quote byte
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if quote != 0 {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < len(raw) {
+				i++
+				b.WriteByte(raw[i])
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			} else if ch == '{' && i+1 < len(raw) && raw[i+1] == ':' {
+				// placeholder inside quoted string -> fallback to legacy string replacement
+				return "", nil, false, nil
+			}
+			continue
+		}
+
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			b.WriteByte(ch)
+			continue
+		}
+
+		if ch == '{' && i+1 < len(raw) && raw[i+1] == ':' {
+			end := strings.IndexByte(raw[i+2:], '}')
+			if end > 0 {
+				endIdx := i + 2 + end
+				key := raw[i+2 : endIdx]
+				if tok, ok := flat[key]; ok {
+					// If the placeholder touches an identifier char (e.g. "field{:n}"),
+					// fall back to legacy string replacement so identifier concatenation works.
+					if (i > 0 && isFilterIdentChar(raw[i-1])) ||
+						(endIdx+1 < len(raw) && isFilterIdentChar(raw[endIdx+1])) {
+						return "", nil, false, nil
+					}
+
+					sentinel, seen := keyToSentinel[key]
+					if !seen {
+						sentinel = filterParamSentinelPrefix + strconv.Itoa(nextIdx) + "__"
+						nextIdx++
+						keyToSentinel[key] = sentinel
+						bound[sentinel] = tok
+					}
+					b.WriteString(sentinel)
+					i = endIdx
+					continue
+				}
+			}
+		}
+
+		b.WriteByte(ch)
+	}
+
+	return b.String(), bound, true, nil
+}
+
+func substituteBoundToken(token fexpr.Token, boundParams map[string]fexpr.Token) fexpr.Token {
+	if len(boundParams) == 0 {
+		return token
+	}
+
+	switch token.Type {
+	case fexpr.TokenIdentifier:
+		if realToken, ok := boundParams[token.Literal]; ok {
+			return realToken
+		}
+	case fexpr.TokenFunction:
+		if origArgs, ok := token.Meta.([]fexpr.Token); ok && len(origArgs) > 0 {
+			copied := make([]fexpr.Token, len(origArgs))
+			for i, arg := range origArgs {
+				copied[i] = substituteBoundToken(arg, boundParams)
+			}
+			token.Meta = copied
+		}
+	}
+
+	return token
+}
+
+func buildParsedFilterExpr(data []fexpr.ExprGroup, fieldResolver FieldResolver, maxExpressions *int, boundParams map[string]fexpr.Token) (dbx.Expression, error) {
 	if len(data) == 0 {
 		return nil, fexpr.ErrEmpty
 	}
@@ -135,11 +348,11 @@ func buildParsedFilterExpr(data []fexpr.ExprGroup, fieldResolver FieldResolver, 
 
 			*maxExpressions--
 
-			expr, exprErr = resolveTokenizedExpr(item, fieldResolver)
+			expr, exprErr = resolveTokenizedExpr(item, fieldResolver, boundParams)
 		case fexpr.ExprGroup:
-			expr, exprErr = buildParsedFilterExpr([]fexpr.ExprGroup{item}, fieldResolver, maxExpressions)
+			expr, exprErr = buildParsedFilterExpr([]fexpr.ExprGroup{item}, fieldResolver, maxExpressions, boundParams)
 		case []fexpr.ExprGroup:
-			expr, exprErr = buildParsedFilterExpr(item, fieldResolver, maxExpressions)
+			expr, exprErr = buildParsedFilterExpr(item, fieldResolver, maxExpressions, boundParams)
 		default:
 			exprErr = errors.New("unsupported expression item")
 		}
@@ -164,13 +377,13 @@ func buildParsedFilterExpr(data []fexpr.ExprGroup, fieldResolver FieldResolver, 
 	return result, nil
 }
 
-func resolveTokenizedExpr(expr fexpr.Expr, fieldResolver FieldResolver) (dbx.Expression, error) {
-	lResult, lErr := resolveToken(expr.Left, fieldResolver)
+func resolveTokenizedExpr(expr fexpr.Expr, fieldResolver FieldResolver, boundParams map[string]fexpr.Token) (dbx.Expression, error) {
+	lResult, lErr := resolveToken(expr.Left, fieldResolver, boundParams)
 	if lErr != nil || lResult.Identifier == "" {
 		return nil, fmt.Errorf("invalid left operand %q - %v", expr.Left.Literal, lErr)
 	}
 
-	rResult, rErr := resolveToken(expr.Right, fieldResolver)
+	rResult, rErr := resolveToken(expr.Right, fieldResolver, boundParams)
 	if rErr != nil || rResult.Identifier == "" {
 		return nil, fmt.Errorf("invalid right operand %q - %v", expr.Right.Literal, rErr)
 	}
@@ -270,7 +483,11 @@ var normalizedIdentifiers = map[string]string{
 	"false": "0",
 }
 
-func resolveToken(token fexpr.Token, fieldResolver FieldResolver) (*ResolverResult, error) {
+func resolveToken(token fexpr.Token, fieldResolver FieldResolver, boundParams map[string]fexpr.Token) (*ResolverResult, error) {
+	// Replace sentinel tokens with real typed fexpr.Tokens (including inside function args)
+	// without mutating the cached AST.
+	token = substituteBoundToken(token, boundParams)
+
 	switch token.Type {
 	case fexpr.TokenIdentifier:
 		// check for macros
@@ -324,7 +541,7 @@ func resolveToken(token fexpr.Token, fieldResolver FieldResolver) (*ResolverResu
 
 		args, _ := token.Meta.([]fexpr.Token)
 		return fn(func(argToken fexpr.Token) (*ResolverResult, error) {
-			return resolveToken(argToken, fieldResolver)
+			return resolveToken(argToken, fieldResolver, nil)
 		}, args...)
 	}
 

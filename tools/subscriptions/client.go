@@ -5,13 +5,33 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/inflector"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/security"
 	"github.com/spf13/cast"
 )
 
-const optionsParam = "options"
+const (
+	optionsParam = "options"
+
+	// DefaultClientChannelBufferSize is the buffer size for each DefaultClient's
+	// outbound message channel on the fast path.
+	DefaultClientChannelBufferSize = 64
+
+	// DefaultClientMaxOverflowMessages caps the ordered per-client overflow queue
+	// used to absorb bursts (e.g. large transactions/cascade deletes) without
+	// disconnecting healthy subscribers or allowing unbounded memory growth.
+	DefaultClientMaxOverflowMessages = 8192
+
+	// DefaultClientMaxOverflowBytes caps the total buffered payload bytes in a
+	// client's overflow queue.
+	DefaultClientMaxOverflowBytes = 32 << 20 // 32MB
+
+	// DefaultClientStallTimeout is how long the per-client overflow drainer waits
+	// for a consumer to make progress on a single message before discarding it.
+	DefaultClientStallTimeout = 10 * time.Second
+)
 
 // SubscriptionOptions defines the request options (query params, headers, etc.)
 // for a single subscription topic.
@@ -82,9 +102,15 @@ var _ Client = (*DefaultClient)(nil)
 type DefaultClient struct {
 	store         map[string]any
 	subscriptions map[string]SubscriptionOptions
+	topicCounts   map[string]int
+	broker        *Broker
 	channel       chan Message
+	discardCh     chan struct{}
+	overflow      []Message
+	overflowBytes int
 	id            string
 	mu            sync.RWMutex
+	draining      bool
 	isDiscarded   bool
 }
 
@@ -93,24 +119,75 @@ func NewDefaultClient() *DefaultClient {
 	return &DefaultClient{
 		id:            security.RandomString(40),
 		store:         map[string]any{},
-		channel:       make(chan Message),
+		channel:       make(chan Message, DefaultClientChannelBufferSize),
+		discardCh:     make(chan struct{}),
 		subscriptions: map[string]SubscriptionOptions{},
+		topicCounts:   map[string]int{},
 	}
+}
+
+func extractSubscriptionTopic(sub string) string {
+	topic, _, _ := strings.Cut(sub, "?")
+	return topic
+}
+
+// attachBroker attaches the client to b and indexes its current topics while
+// holding c.mu (strict lock order: client.mu -> broker.topicMu).
+func (c *DefaultClient) attachBroker(b *Broker) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.isDiscarded {
+		return
+	}
+
+	c.broker = b
+	if len(c.topicCounts) == 0 {
+		return
+	}
+
+	topics := make([]string, 0, len(c.topicCounts))
+	for t := range c.topicCounts {
+		topics = append(topics, t)
+	}
+	b.indexClientTopics(c, topics)
+}
+
+// detachBrokerLocked unindexes the client from its attached broker (if any).
+// If onlyBroker is non-nil, it only detaches when c.broker == onlyBroker.
+// Must be called with c.mu held (strict lock order: client.mu -> broker.topicMu).
+func (c *DefaultClient) detachBrokerLocked(onlyBroker *Broker) {
+	if c.broker == nil || (onlyBroker != nil && c.broker != onlyBroker) {
+		return
+	}
+
+	if len(c.topicCounts) > 0 {
+		topics := make([]string, 0, len(c.topicCounts))
+		for t := range c.topicCounts {
+			topics = append(topics, t)
+		}
+		c.broker.unindexClientTopics(c.id, topics)
+	}
+	c.broker = nil
+}
+
+// detachAndDiscard unindexes the client from b (if attached) and discards it
+// atomically under c.mu (strict lock order: client.mu -> broker.topicMu).
+func (c *DefaultClient) detachAndDiscard(b *Broker) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.detachBrokerLocked(b)
+	c.discardLocked()
 }
 
 // Id implements the [Client.Id] interface method.
 func (c *DefaultClient) Id() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
 	return c.id
 }
 
 // Channel implements the [Client.Channel] interface method.
 func (c *DefaultClient) Channel() chan Message {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
 	return c.channel
 }
 
@@ -133,13 +210,20 @@ func (c *DefaultClient) Subscriptions(prefixes ...string) map[string]Subscriptio
 		return result
 	}
 
-	result := make(map[string]SubscriptionOptions)
+	if len(c.subscriptions) == 0 {
+		return nil
+	}
+
+	var result map[string]SubscriptionOptions
 
 	for _, prefix := range prefixes {
 		for s, options := range c.subscriptions {
 			// "?" ensures that the options query start character is always there
 			// so that it can be used as an end separator when looking only for the main subscription topic
 			if strings.HasPrefix(s+"?", prefix) {
+				if result == nil {
+					result = make(map[string]SubscriptionOptions)
+				}
 				result[s] = options
 			}
 		}
@@ -155,6 +239,8 @@ func (c *DefaultClient) Subscribe(subs ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	var addedTopics []string
+
 	for _, s := range subs {
 		if s == "" {
 			continue // skip empty
@@ -166,11 +252,13 @@ func (c *DefaultClient) Subscribe(subs ...string) {
 			Query   map[string]any `json:"query"`
 			Headers map[string]any `json:"headers"`
 		}{}
-		u, err := url.Parse(s)
-		if err == nil {
-			raw := u.Query().Get(optionsParam)
-			if raw != "" {
-				json.Unmarshal([]byte(raw), &rawOptions)
+		if strings.Contains(s, "?") {
+			u, err := url.Parse(s)
+			if err == nil {
+				raw := u.Query().Get(optionsParam)
+				if raw != "" {
+					json.Unmarshal([]byte(raw), &rawOptions)
+				}
 			}
 		}
 
@@ -191,7 +279,24 @@ func (c *DefaultClient) Subscribe(subs ...string) {
 			options.Headers[inflector.Snakecase(k)] = cast.ToString(v)
 		}
 
+		if _, existed := c.subscriptions[s]; !existed {
+			topic := extractSubscriptionTopic(s)
+			if c.topicCounts == nil {
+				c.topicCounts = map[string]int{}
+			}
+			c.topicCounts[topic]++
+			if c.topicCounts[topic] == 1 {
+				addedTopics = append(addedTopics, topic)
+			}
+		}
+
 		c.subscriptions[s] = options
+	}
+
+	// Update the broker index while still holding c.mu (strict lock order: client.mu -> broker.topicMu)
+	// so concurrent Subscribe/Unsubscribe calls cannot reorder index mutations, and never index discarded clients.
+	if c.broker != nil && !c.isDiscarded && len(addedTopics) > 0 {
+		c.broker.indexClientTopics(c, addedTopics)
 	}
 }
 
@@ -202,15 +307,36 @@ func (c *DefaultClient) Unsubscribe(subs ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	var removedTopics []string
+
 	if len(subs) > 0 {
 		for _, s := range subs {
-			delete(c.subscriptions, s)
+			if _, existed := c.subscriptions[s]; existed {
+				delete(c.subscriptions, s)
+				topic := extractSubscriptionTopic(s)
+				if c.topicCounts[topic] <= 1 {
+					delete(c.topicCounts, topic)
+					removedTopics = append(removedTopics, topic)
+				} else {
+					c.topicCounts[topic]--
+				}
+			}
 		}
 	} else {
 		// unsubscribe all
-		for s := range c.subscriptions {
-			delete(c.subscriptions, s)
+		clear(c.subscriptions)
+		if len(c.topicCounts) > 0 {
+			removedTopics = make([]string, 0, len(c.topicCounts))
+			for t := range c.topicCounts {
+				removedTopics = append(removedTopics, t)
+			}
+			clear(c.topicCounts)
 		}
+	}
+
+	// Update the broker index while still holding c.mu (strict lock order: client.mu -> broker.topicMu).
+	if c.broker != nil && len(removedTopics) > 0 {
+		c.broker.unindexClientTopics(c.id, removedTopics)
 	}
 }
 
@@ -253,13 +379,28 @@ func (c *DefaultClient) Discard() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.detachBrokerLocked(nil)
+	c.discardLocked()
+}
+
+// discardLocked marks the client discarded and signals/closes channels safely.
+// Must be called with c.mu held.
+func (c *DefaultClient) discardLocked() {
 	if c.isDiscarded {
 		return
 	}
 
-	close(c.channel)
-
 	c.isDiscarded = true
+	c.overflow = nil
+	c.overflowBytes = 0
+	close(c.discardCh)
+
+	// If an overflow drain goroutine is running, it exclusively owns sending on
+	// c.channel and will close c.channel as soon as it wakes up on c.discardCh.
+	// Otherwise close c.channel immediately here.
+	if !c.draining {
+		close(c.channel)
+	}
 }
 
 // IsDiscarded implements the [Client.IsDiscarded] interface method.
@@ -271,15 +412,139 @@ func (c *DefaultClient) IsDiscarded() bool {
 }
 
 // Send sends the specified message to the client's channel (if not discarded).
+//
+// Send never blocks the caller: when the fast-path channel buffer is full during
+// a burst (e.g. large transactions or cascade deletes), messages are queued in
+// strict FIFO order and drained by a single per-client goroutine. The client is
+// only discarded if it exceeds overflow limits or stalls with zero progress for
+// DefaultClientStallTimeout.
 func (c *DefaultClient) Send(m Message) {
-	if c.IsDiscarded() {
+	c.mu.Lock()
+	if c.isDiscarded {
+		c.mu.Unlock()
 		return
 	}
 
-	// "gracefully" handle panics since channel close is not blocking and could cause races
-	defer func() {
-		recover()
-	}()
+	// Fast path: when no overflow is draining, send directly into the buffered channel.
+	if !c.draining {
+		select {
+		case c.channel <- m:
+			c.mu.Unlock()
+			return
+		default:
+		}
+	}
 
-	c.channel <- m
+	// Overflow path: enforce message count and byte caps before appending.
+	if len(c.overflow) >= DefaultClientMaxOverflowMessages ||
+		c.overflowBytes+len(m.Data) > DefaultClientMaxOverflowBytes {
+		c.detachBrokerLocked(nil)
+		c.discardLocked()
+		c.mu.Unlock()
+		return
+	}
+
+	c.overflow = append(c.overflow, m)
+	c.overflowBytes += len(m.Data)
+
+	if !c.draining {
+		c.draining = true
+		go c.drainOverflow()
+	}
+
+	c.mu.Unlock()
+}
+
+func (c *DefaultClient) drainOverflow() {
+	timer := time.NewTimer(DefaultClientStallTimeout)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	for {
+		c.mu.Lock()
+		if c.isDiscarded {
+			c.draining = false
+			close(c.channel)
+			c.mu.Unlock()
+			return
+		}
+		if len(c.overflow) == 0 {
+			c.overflow = nil
+			c.overflowBytes = 0
+			c.draining = false
+			c.mu.Unlock()
+			return
+		}
+
+		msg := c.overflow[0]
+		c.overflow[0] = Message{}
+		c.overflow = c.overflow[1:]
+		c.overflowBytes -= len(msg.Data)
+		if len(c.overflow) == 0 {
+			c.overflow = nil
+		} else if cap(c.overflow) > 128 && len(c.overflow)*4 <= cap(c.overflow) {
+			compacted := make([]Message, len(c.overflow))
+			copy(compacted, c.overflow)
+			c.overflow = compacted
+		}
+		doneCh := c.discardCh
+		c.mu.Unlock()
+
+		// Non-blocking fast attempt before arming the stall timer.
+		select {
+		case c.channel <- msg:
+			continue
+		case <-doneCh:
+			c.mu.Lock()
+			c.draining = false
+			close(c.channel)
+			c.mu.Unlock()
+			return
+		default:
+		}
+
+		timer.Reset(DefaultClientStallTimeout)
+		select {
+		case c.channel <- msg:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-doneCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			c.mu.Lock()
+			c.draining = false
+			close(c.channel)
+			c.mu.Unlock()
+			return
+		case <-timer.C:
+			// Consumer made zero progress within DefaultClientStallTimeout: discard and exit.
+			c.mu.Lock()
+			c.detachBrokerLocked(nil)
+			c.draining = false
+			if !c.isDiscarded {
+				c.isDiscarded = true
+				c.overflow = nil
+				c.overflowBytes = 0
+				close(c.discardCh)
+				close(c.channel)
+			} else {
+				close(c.channel)
+			}
+			c.mu.Unlock()
+			return
+		}
+	}
 }

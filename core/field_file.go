@@ -8,6 +8,7 @@ import (
 	"log"
 	"regexp"
 	"strings"
+	"sync"
 
 	validation "ganigeorgiev.com/pocketbase/ozzo-validation/v4"
 	"ganigeorgiev.com/pocketbase/pocketbase/core/validators"
@@ -15,6 +16,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/list"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
 	"github.com/spf13/cast"
+	"golang.org/x/sync/errgroup"
 )
 
 func init() {
@@ -30,8 +32,9 @@ const DefaultFileFieldMaxSize int64 = 5 << 20
 var looseFilenameRegex = regexp.MustCompile(`^[^\./\\][^/\\]+$`)
 
 const (
-	deletedFilesPrefix  = internalCustomFieldKeyPrefix + "_deletedFilesPrefix_"
-	uploadedFilesPrefix = internalCustomFieldKeyPrefix + "_uploadedFilesPrefix_"
+	deletedFilesPrefix     = internalCustomFieldKeyPrefix + "_deletedFilesPrefix_"
+	uploadedFilesPrefix    = internalCustomFieldKeyPrefix + "_uploadedFilesPrefix_"
+	latestOriginalCacheKey = internalCustomFieldKeyPrefix + "_latestOriginalRecord"
 )
 
 var (
@@ -250,22 +253,24 @@ func (f *FileField) ValidateValue(app App, record *Record) error {
 	// validate existing and disallow new plain string filenames submission
 	// (new files must be *filesystem.File)
 	// ---
-	oldExistingStrings := f.toSliceValue(f.getLatestOldValue(app, record))
 	existingStrings := list.ToInterfaceSlice(f.extractPlainStrings(files))
-	addedStrings := f.excludeFiles(existingStrings, oldExistingStrings)
+	if len(existingStrings) > 0 {
+		oldExistingStrings := f.toSliceValue(f.getLatestOldValue(app, record))
+		addedStrings := f.excludeFiles(existingStrings, oldExistingStrings)
 
-	if len(addedStrings) > 0 {
-		invalidFiles := make([]string, len(addedStrings))
-		for i, invalid := range addedStrings {
-			invalidStr := cast.ToString(invalid)
-			if len(invalidStr) > 250 {
-				invalidStr = invalidStr[:250]
+		if len(addedStrings) > 0 {
+			invalidFiles := make([]string, len(addedStrings))
+			for i, invalid := range addedStrings {
+				invalidStr := cast.ToString(invalid)
+				if len(invalidStr) > 250 {
+					invalidStr = invalidStr[:250]
+				}
+				invalidFiles[i] = invalidStr
 			}
-			invalidFiles[i] = invalidStr
-		}
 
-		return validation.NewError("validation_invalid_file", "Invalid new files: {{.invalidFiles}}.").
-			SetParams(map[string]any{"invalidFiles": invalidFiles})
+			return validation.NewError("validation_invalid_file", "Invalid new files: {{.invalidFiles}}.").
+				SetParams(map[string]any{"invalidFiles": invalidFiles})
+		}
 	}
 
 	maxSelect := f.maxSelect()
@@ -341,7 +346,30 @@ func (f *FileField) Intercept(
 ) error {
 	switch actionName {
 	case InterceptorActionCreateExecute, InterceptorActionUpdateExecute:
-		oldValue := f.getLatestOldValue(app, record)
+		var oldValue any
+		var ownsOriginalCache bool
+		if !record.IsNew() {
+			if record.ignoreUnchangedFields && (record.data == nil || !record.data.Has(f.Name)) {
+				oldValue = record.Original().GetRaw(f.Name)
+			} else if cached, ok := record.GetRaw(latestOriginalCacheKey).(*Record); ok && cached != nil {
+				oldValue = cached.GetRaw(f.Name)
+			} else {
+				latestOriginal, findErr := app.FindRecordById(record.Collection(), cast.ToString(record.LastSavedPK()))
+				if findErr == nil {
+					oldValue = latestOriginal.GetRaw(f.Name)
+					// Share this single DB read across any additional FileFields in the same record save.
+					record.SetRaw(latestOriginalCacheKey, latestOriginal)
+					ownsOriginalCache = true
+				} else {
+					oldValue = record.Original().GetRaw(f.Name)
+				}
+			}
+		} else {
+			oldValue = record.Original().GetRaw(f.Name)
+		}
+		if ownsOriginalCache {
+			defer record.SetRaw(latestOriginalCacheKey, nil)
+		}
 
 		err := f.processFilesToUpload(app.Context(), app, record)
 		if err != nil {
@@ -576,13 +604,43 @@ func (f *FileField) processFilesToUpload(ctx context.Context, app App, record *R
 	var failed []error     // list of upload errors
 	var succeeded []string // list of uploaded file names
 
-	for _, upload := range uploads {
+	if len(uploads) == 1 {
+		upload := uploads[0]
 		path := baseFilesPath + "/" + upload.Name
 		if err := fsys.UploadFile(upload, path); err == nil {
 			succeeded = append(succeeded, upload.Name)
 		} else {
 			failed = append(failed, fmt.Errorf("%q: %w", upload.Name, err))
-			break // for now stop on the first error since we currently don't allow partial uploads
+		}
+	} else {
+		// Upload multiple files concurrently (bounded to 4 workers) to avoid serializing S3/disk I/O.
+		var mu sync.Mutex
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(4)
+
+		for _, upload := range uploads {
+			upload := upload
+			g.Go(func() error {
+				if err := gctx.Err(); err != nil {
+					return err
+				}
+				path := baseFilesPath + "/" + upload.Name
+				if err := fsys.UploadFile(upload, path); err == nil {
+					mu.Lock()
+					succeeded = append(succeeded, upload.Name)
+					mu.Unlock()
+					return nil
+				} else {
+					mu.Lock()
+					failed = append(failed, fmt.Errorf("%q: %w", upload.Name, err))
+					mu.Unlock()
+					return err
+				}
+			})
+		}
+
+		if waitErr := g.Wait(); waitErr != nil && len(failed) == 0 {
+			failed = append(failed, waitErr)
 		}
 	}
 

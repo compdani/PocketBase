@@ -287,12 +287,31 @@ func processInternalRequest(
 
 	// construct a new http.Request
 	// ---------------------------------------------------------------
-	buf, mw, err := multipartDataFromInternalRequest(ir)
-	if err != nil {
-		return nil, err
+	var bodyReader io.Reader
+	var contentType string
+
+	if internalRequestHasFiles(ir) {
+		buf, mw, err := multipartDataFromInternalRequest(ir)
+		if err != nil {
+			return nil, err
+		}
+		bodyReader = buf
+		contentType = mw.FormDataContentType()
+	} else if len(ir.Body) > 0 {
+		// Fast path for file-less sub-requests: pass JSON directly without multipart
+		// boundary generation, encoding, and re-parsing overhead.
+		rawBody, err := json.Marshal(ir.Body)
+		if err != nil {
+			return nil, err
+		}
+		bodyReader = bytes.NewReader(rawBody)
+		contentType = "application/json"
+	} else {
+		bodyReader = http.NoBody
+		contentType = "application/json"
 	}
 
-	r, err := http.NewRequest(strings.ToUpper(ir.Method), ir.URL, buf)
+	r, err := http.NewRequest(strings.ToUpper(ir.Method), ir.URL, bodyReader)
 	if err != nil {
 		return nil, err
 	}
@@ -347,7 +366,7 @@ func processInternalRequest(
 
 		r.Header.Set(k, v)
 	}
-	r.Header.Set("Content-Type", mw.FormDataContentType())
+	r.Header.Set("Content-Type", contentType)
 
 	// construct a new RequestEvent
 	// ---------------------------------------------------------------
@@ -386,6 +405,16 @@ func processInternalRequest(
 		Status: result.StatusCode,
 		Body:   body,
 	}, nil
+}
+
+func internalRequestHasFiles(ir *core.InternalRequest) bool {
+	for _, rawV := range ir.Body {
+		switch rawV.(type) {
+		case *filesystem.File, []*filesystem.File:
+			return true
+		}
+	}
+	return false
 }
 
 func multipartDataFromInternalRequest(ir *core.InternalRequest) (*bytes.Buffer, *multipart.Writer, error) {

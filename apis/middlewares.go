@@ -15,15 +15,12 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/hook"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/list"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/router"
-	"ganigeorgiev.com/pocketbase/pocketbase/tools/routine"
-	"github.com/spf13/cast"
 )
 
 // Common request event store keys used by the middlewares and api handlers.
 const (
 	RequestEventKeyLogMeta = "pbLogMeta" // extra data to store with the request activity log
 
-	requestEventKeyExecStart              = "__execStart"                 // the value must be time.Time
 	requestEventKeySkipSuccessActivityLog = "__skipSuccessActivityLogger" // the value must be bool
 )
 
@@ -377,18 +374,23 @@ func activityLogger() *hook.Handler[*core.RequestEvent] {
 		Id:       DefaultActivityLoggerMiddlewareId,
 		Priority: DefaultActivityLoggerMiddlewarePriority,
 		Func: func(e *core.RequestEvent) error {
-			e.Set(requestEventKeyExecStart, time.Now())
+			// Skip timing and event store allocations entirely when log retention is disabled.
+			if e.App.Settings().Logs.MaxDays == 0 {
+				return e.Next()
+			}
+
+			started := time.Now()
 
 			err := e.Next()
 
-			logRequest(e, err)
+			logRequest(e, err, started)
 
 			return err
 		},
 	}
 }
 
-func logRequest(event *core.RequestEvent, err error) {
+func logRequest(event *core.RequestEvent, err error, started time.Time) {
 	// no logs retention
 	if event.App.Settings().Logs.MaxDays == 0 {
 		return
@@ -401,6 +403,15 @@ func logRequest(event *core.RequestEvent, err error) {
 
 	// the OK route has explicitly disabled the activity logger
 	if isOKState && event.Get(requestEventKeySkipSuccessActivityLog) != nil {
+		return
+	}
+
+	// Skip building attributes and unescaping if the logger wouldn't record this level anyway.
+	targetLevel := slog.LevelError
+	if isOKState {
+		targetLevel = slog.LevelInfo
+	}
+	if !event.App.Logger().Enabled(event.Request.Context(), targetLevel) {
 		return
 	}
 
@@ -453,7 +464,6 @@ func logRequest(event *core.RequestEvent, err error) {
 
 	attrs = append(attrs, slog.Int("status", status))
 
-	started := cast.ToTime(event.Get(requestEventKeyExecStart))
 	if !started.IsZero() {
 		attrs = append(attrs, slog.Float64("execTime", float64(time.Since(started))/float64(time.Millisecond)))
 	}
@@ -480,22 +490,20 @@ func logRequest(event *core.RequestEvent, err error) {
 		)
 	}
 
-	// don't block on logs write
-	routine.FireAndForget(func() {
-		message := method + " "
+	message := method + " "
+	if escaped, unescapeErr := url.PathUnescape(requestUri); unescapeErr == nil {
+		message += escaped
+	} else {
+		message += requestUri
+	}
 
-		if escaped, unescapeErr := url.PathUnescape(requestUri); unescapeErr == nil {
-			message += escaped
-		} else {
-			message += requestUri
-		}
-
-		if isOKState {
-			event.App.Logger().Info(message, attrs...)
-		} else {
-			event.App.Logger().Error(message, attrs...)
-		}
-	})
+	// Enqueue directly into the non-blocking BatchHandler without spawning a goroutine per request
+	// (the BatchHandler flushes to SQLite asynchronously in WriteFunc).
+	if isOKState {
+		event.App.Logger().Info(message, attrs...)
+	} else {
+		event.App.Logger().Error(message, attrs...)
+	}
 }
 
 func cutStr(str string, max int) string {

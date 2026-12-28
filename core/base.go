@@ -207,6 +207,7 @@ type BaseApp struct {
 	config              *BaseAppConfig
 	txInfo              *TxAppInfo
 	store               *store.Store[string, any]
+	caches              *appCaches
 	cron                *cron.Cron
 	settings            *Settings
 	subscriptionsBroker *subscriptions.Broker
@@ -227,6 +228,7 @@ func NewBaseApp(config BaseAppConfig) *BaseApp {
 		ctx:                 baseAppCtx,
 		settings:            newDefaultSettings(),
 		store:               store.New[string, any](nil),
+		caches:              newAppCaches(),
 		cron:                cron.New(),
 		subscriptionsBroker: subscriptions.NewBroker(),
 		config:              &config,
@@ -566,6 +568,10 @@ func (app *BaseApp) ClearBootstrap() error {
 				}
 			}
 			*db = nil
+		}
+
+		if app.caches != nil {
+			app.caches.clear()
 		}
 
 		if len(errs) > 0 {
@@ -1345,7 +1351,7 @@ func (app *BaseApp) initDataDB() error {
 	nonconcurrentDB = nonconcurrentDB.WithContext(app.Context())
 	nonconcurrentDB.DB().SetMaxOpenConns(1)
 	nonconcurrentDB.DB().SetMaxIdleConns(1)
-	nonconcurrentDB.DB().SetConnMaxIdleTime(3 * time.Minute)
+	nonconcurrentDB.DB().SetConnMaxIdleTime(0)
 
 	if app.IsDev() {
 		nonconcurrentDB.QueryLogFunc = func(ctx context.Context, t time.Duration, sql string, rows *sql.Rows, err error) {
@@ -1409,7 +1415,7 @@ func (app *BaseApp) initAuxDB() error {
 	nonconcurrentDB = nonconcurrentDB.WithContext(app.Context())
 	nonconcurrentDB.DB().SetMaxOpenConns(1)
 	nonconcurrentDB.DB().SetMaxIdleConns(1)
-	nonconcurrentDB.DB().SetConnMaxIdleTime(3 * time.Minute)
+	nonconcurrentDB.DB().SetConnMaxIdleTime(0)
 
 	app.auxConcurrentDB = concurrentDB
 	app.auxNonconcurrentDB = nonconcurrentDB
@@ -1433,6 +1439,10 @@ func supportFiles(m Model) bool {
 
 	if collection == nil {
 		return true
+	}
+
+	if idx := collection.getFieldIndex(); idx != nil {
+		return len(idx.fileFields) > 0
 	}
 
 	for _, f := range collection.Fields {
@@ -1590,15 +1600,20 @@ func (app *BaseApp) initLogger() error {
 	done := make(chan struct{}, 1)
 
 	runLogsWrite := func(logs []*logger.Log) {
-		if !app.IsBootstrapped() || app.Settings().Logs.MaxDays == 0 {
+		if !app.IsBootstrapped() || app.Settings().Logs.MaxDays == 0 || len(logs) == 0 {
 			return
 		}
 
-		// write the accumulated logs
-		//
-		// note: based on several local tests there is no
-		// significant performance difference between small number
-		// of separate write queries vs 1 big INSERT
+		// Fast path: when no custom hooks observe _logs creation, batch insert rows
+		// in multi-row INSERT statements inside a single aux transaction.
+		if canBulkInsertLogs(app) {
+			app.AuxRunInTransaction(func(txApp App) error {
+				return bulkInsertLogs(txApp, logs)
+			})
+			return
+		}
+
+		// Fallback when custom model hooks are registered (preserves full hook execution).
 		app.AuxRunInTransaction(func(txApp App) error {
 			model := &Log{}
 			for _, l := range logs {
@@ -1618,6 +1633,8 @@ func (app *BaseApp) initLogger() error {
 		})
 	}
 
+	var hasPendingLogs atomic.Bool
+
 	handler := logger.NewBatchHandler(logger.BatchOptions{
 		Level:     getLoggerMinLevel(app),
 		BatchSize: 200,
@@ -1631,13 +1648,21 @@ func (app *BaseApp) initLogger() error {
 				}
 			}
 
-			if !stopped.Load() {
+			if app.Settings().Logs.MaxDays <= 0 {
+				return false
+			}
+
+			// Reset the flush ticker only when transitioning from idle -> pending
+			// instead of resetting the runtime timer on every single log call.
+			if !stopped.Load() && hasPendingLogs.CompareAndSwap(false, true) {
 				ticker.Reset(duration)
 			}
 
-			return app.Settings().Logs.MaxDays > 0
+			return true
 		},
 		WriteFunc: func(ctx context.Context, logs []*logger.Log) error {
+			hasPendingLogs.Store(false)
+
 			// don't block and wait for the write transaction to complete
 			// when we can't be sure if the logs write wasn't triggered while
 			// inside another AUX db transaction (ticker or batch threshold reached)

@@ -3,6 +3,7 @@ package hook
 import (
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/security"
 )
@@ -53,7 +54,18 @@ type Handler[T Resolver] struct {
 //	h.Trigger(&CustomEvent{ SomeField: 123 })
 type Hook[T Resolver] struct {
 	handlers []*Handler[T]
+	snapshot atomic.Pointer[[]*Handler[T]]
 	mu       sync.RWMutex
+}
+
+func (h *Hook[T]) updateSnapshotLocked() {
+	if len(h.handlers) == 0 {
+		h.snapshot.Store(nil)
+		return
+	}
+	cp := make([]*Handler[T], len(h.handlers))
+	copy(cp, h.handlers)
+	h.snapshot.Store(&cp)
 }
 
 // Bind registers the provided handler to the current hooks queue.
@@ -100,6 +112,8 @@ func (h *Hook[T]) Bind(handler *Handler[T]) string {
 		return h.handlers[i].Priority < h.handlers[j].Priority
 	})
 
+	h.updateSnapshotLocked()
+
 	return handler.Id
 }
 
@@ -125,6 +139,7 @@ func (h *Hook[T]) Unbind(idsToRemove ...string) {
 			}
 		}
 	}
+	h.updateSnapshotLocked()
 }
 
 // UnbindAll removes all registered handlers.
@@ -133,14 +148,29 @@ func (h *Hook[T]) UnbindAll() {
 	defer h.mu.Unlock()
 
 	h.handlers = nil
+	h.snapshot.Store(nil)
 }
 
 // Length returns to total number of registered hook handlers.
 func (h *Hook[T]) Length() int {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+	if s := h.snapshot.Load(); s != nil {
+		return len(*s)
+	}
+	return 0
+}
 
-	return len(h.handlers)
+// HasOnlyIds reports whether every registered handler has an ID present in allowedIds.
+func (h *Hook[T]) HasOnlyIds(allowedIds map[string]struct{}) bool {
+	s := h.snapshot.Load()
+	if s == nil {
+		return true
+	}
+	for _, handler := range *s {
+		if _, ok := allowedIds[handler.Id]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // Trigger executes all registered hook handlers one by one
@@ -151,24 +181,55 @@ func (h *Hook[T]) Length() int {
 //
 // NB! Each hook handler must call event.Next() in order the hook chain to proceed.
 func (h *Hook[T]) Trigger(event T, oneOffHandlerFuncs ...func(T) error) error {
-	h.mu.RLock()
-	handlers := make([]func(T) error, 0, len(h.handlers)+len(oneOffHandlerFuncs))
-	for _, handler := range h.handlers {
-		handlers = append(handlers, handler.Func)
+	var hList []*Handler[T]
+	if s := h.snapshot.Load(); s != nil {
+		hList = *s
 	}
-	handlers = append(handlers, oneOffHandlerFuncs...)
-	h.mu.RUnlock()
 
-	event.setNextFunc(nil) // reset in case the event is being reused
+	nH := len(hList)
+	nO := len(oneOffHandlerFuncs)
+	total := nH + nO
 
-	for i := len(handlers) - 1; i >= 0; i-- {
-		i := i
-		old := event.nextFunc()
-		event.setNextFunc(func() error {
-			event.setNextFunc(old)
-			return handlers[i](event)
-		})
+	if total == 0 {
+		event.setNextFunc(nil)
+		return nil
 	}
+
+	if total == 1 {
+		event.setNextFunc(nil)
+		if nH == 1 {
+			return hList[0].Func(event)
+		}
+		return oneOffHandlerFuncs[0](event)
+	}
+
+	idx := 0
+	var next func() error
+	next = func() error {
+		if idx < nH {
+			fn := hList[idx].Func
+			idx++
+			if idx < total {
+				event.setNextFunc(next)
+			} else {
+				event.setNextFunc(nil)
+			}
+			return fn(event)
+		}
+		if off := idx - nH; off < nO {
+			fn := oneOffHandlerFuncs[off]
+			idx++
+			if idx < total {
+				event.setNextFunc(next)
+			} else {
+				event.setNextFunc(nil)
+			}
+			return fn(event)
+		}
+		return nil
+	}
+
+	event.setNextFunc(next)
 
 	return event.Next()
 }

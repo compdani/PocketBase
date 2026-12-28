@@ -115,7 +115,7 @@ func (app *BaseApp) delete(model Model, isForAuxDB bool) error {
 				db = e.App.NonconcurrentDB()
 			}
 
-			return baseLockRetry(func(attempt int) error {
+			return baseLockRetryWithContext(e.App.Context(), func(attempt int) error {
 				_, err := db.Delete(e.Model.TableName(), dbx.HashExp{
 					idColumn: pk,
 				}).Execute()
@@ -244,7 +244,7 @@ func (app *BaseApp) create(model Model, withValidations bool, isForAuxDB bool) e
 				db = e.App.NonconcurrentDB()
 			}
 
-			dbErr := baseLockRetry(func(attempt int) error {
+			dbErr := baseLockRetryWithContext(e.App.Context(), func(attempt int) error {
 				if m, ok := e.Model.(DBExporter); ok {
 					data, err := m.DBExport(e.App)
 					if err != nil {
@@ -338,7 +338,7 @@ func (app *BaseApp) update(model Model, withValidations bool, isForAuxDB bool) e
 				db = e.App.NonconcurrentDB()
 			}
 
-			return baseLockRetry(func(attempt int) error {
+			return baseLockRetryWithContext(e.App.Context(), func(attempt int) error {
 				if m, ok := e.Model.(DBExporter); ok {
 					data, err := m.DBExport(e.App)
 					if err != nil {

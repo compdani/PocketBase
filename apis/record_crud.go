@@ -84,8 +84,12 @@ func recordsList(e *core.RequestEvent) error {
 		searchProvider.CountCol("_rowid_")
 	}
 
+	if err := searchProvider.ParseValues(e.Request.URL.Query()); err != nil {
+		return firstApiError(err, e.BadRequestError("", err))
+	}
+
 	records := []*core.Record{}
-	result, err := searchProvider.ParseAndExec(e.Request.URL.Query().Encode(), &records)
+	result, err := searchProvider.Exec(&records)
 	if err != nil {
 		return firstApiError(err, e.BadRequestError("", err))
 	}
@@ -436,29 +440,15 @@ func recordUpdate(responseWriteAfterTx bool, optFinalizer func(data any) error) 
 		// available when accessing requestInfo.Body
 		requestInfo.Body = data
 
-		ruleFunc := func(q *dbx.SelectQuery) error {
-			if !hasSuperuserAuth && collection.UpdateRule != nil && *collection.UpdateRule != "" {
-				resolver := core.NewRecordFieldResolver(e.App, collection, requestInfo, true)
-
-				expr, err := search.FilterData(*collection.UpdateRule).BuildExpr(resolver)
-				if err != nil {
-					return err
-				}
-
-				q.AndWhere(expr)
-
-				err = resolver.UpdateQuery(q)
-				if err != nil {
-					return err
-				}
+		// check access rules without re-fetching and re-hydrating the full record
+		if !hasSuperuserAuth && collection.UpdateRule != nil && *collection.UpdateRule != "" {
+			ok, accessErr := e.App.CanAccessRecord(record, requestInfo, collection.UpdateRule)
+			if accessErr != nil {
+				return firstApiError(accessErr, e.NotFoundError("", accessErr))
 			}
-			return nil
-		}
-
-		// refetch with access checks
-		record, err = e.App.FindRecordById(collection, recordId, ruleFunc)
-		if err != nil {
-			return firstApiError(err, e.NotFoundError("", err))
+			if !ok {
+				return e.NotFoundError("", nil)
+			}
 		}
 
 		form := forms.NewRecordUpsert(e.App, record)
